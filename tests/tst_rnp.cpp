@@ -88,6 +88,10 @@ private slots:
     void decryptSigned_data();
     void decryptSigned();
     void verifySubkeySignature();
+    void keyMetadata_data();
+    void keyMetadata();
+    void findSecrets_data();
+    void findSecrets();
     void keyringSaved_data();
     void keyringSaved();
     void removalSaved_data();
@@ -99,6 +103,10 @@ private slots:
     void importFailure_data();
     void importFailure();
     void importCreatesHome();
+    void capabilityFilters_data();
+    void capabilityFilters();
+    void keyAlgorithm_data();
+    void keyAlgorithm();
 
 private:
     QByteArray exportedKey(uint flags, QString *id, QStringList *fingerprints);
@@ -415,6 +423,128 @@ void tst_Rnp::verifySubkeySignature()
     QCOMPARE(int(status), int(Crypto::CryptoManager::VerificationSucceeded));
 }
 
+void tst_Rnp::keyMetadata_data()
+{
+    QTest::addColumn<uint>("creation");
+    QTest::addColumn<uint>("expiration");
+    QTest::addColumn<QString>("expired");
+
+    QTest::newRow("expiring") << 0u << 365u * 24 * 3600 << QStringLiteral("false");
+    QTest::newRow("not expiring") << 0u << 0u << QStringLiteral("false");
+    // Created on 2020-01-01, valid for one day.
+    QTest::newRow("expired") << 1577836800u << 24u * 3600 << QStringLiteral("true");
+}
+
+// The filter data of a primary key with two user IDs.
+void tst_Rnp::keyMetadata()
+{
+    QFETCH(uint, creation);
+    QFETCH(uint, expiration);
+    QFETCH(QString, expired);
+
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG), rnp_result_t(RNP_SUCCESS));
+    if (creation)
+        QCOMPARE(rnp_set_timestamp(ffi, creation), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t primary = nullptr;
+    QCOMPARE(rnp_generate_key_rsa(ffi, 2048, 2048, "Test <test@example.invalid>",
+                                  nullptr, &primary),
+             rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_key_add_uid(primary, "other@example.invalid", nullptr, 0, 0, false),
+             rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_key_set_expiration(primary, expiration), rnp_result_t(RNP_SUCCESS));
+    uint32_t created = 0;
+    QCOMPARE(rnp_key_get_creation(primary, &created), rnp_result_t(RNP_SUCCESS));
+    const QString id = keyid(primary);
+    rnp_key_handle_destroy(primary);
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/pubring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/secring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_SECRET_KEYS));
+    rnp_ffi_destroy(ffi);
+
+    Plugin plugin;
+    const Crypto::Key key = plugin.m_rnp.publicKeyring().key(id).toCryptoKey(plugin.name());
+    QCOMPARE(key.filterData(QStringLiteral("Expired")), expired);
+    QCOMPARE(key.filterData(QStringLiteral("Creation-Date")),
+             QDateTime::fromTime_t(created).toString());
+    QCOMPARE(key.filterData(QStringLiteral("Expire-Date")),
+             expiration ? QDateTime::fromTime_t(created + expiration).toString() : QString());
+    QCOMPARE(key.filterData(QStringLiteral("User-Emails")),
+             QStringLiteral("test@example.invalid,other@example.invalid"));
+
+    Secrets::Secret::FilterData filter;
+    filter.insert(QStringLiteral("email"), QStringLiteral("test@example.invalid"));
+    QVector<Secrets::Secret::Identifier> identifiers;
+    QCOMPARE(plugin.findSecrets(id, filter, Secrets::StoragePlugin::OperatorAnd,
+                                &identifiers).code(),
+             Secrets::Result::Succeeded);
+    bool found = false;
+    for (const Secrets::Secret::Identifier &identifier : identifiers)
+        found = found || identifier.collectionName() == id;
+    QVERIFY(found);
+}
+
+void tst_Rnp::findSecrets_data()
+{
+    QTest::addColumn<bool>("all");
+
+    QTest::newRow("named collection") << false;
+    QTest::newRow("import") << true;
+}
+
+// Two keys; the search in the collection of the first finds the first,
+// the search in "import" finds both.
+void tst_Rnp::findSecrets()
+{
+    QFETCH(bool, all);
+
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG), rnp_result_t(RNP_SUCCESS));
+    QStringList ids;
+    QStringList fingerprints;
+    QStringList collections;
+    const QStringList users = QStringList() << QStringLiteral("First <first@example.invalid>")
+                                            << QStringLiteral("Second <second@example.invalid>");
+    for (const QString &user : users) {
+        rnp_key_handle_t primary = nullptr;
+        QCOMPARE(rnp_generate_key_rsa(ffi, 2048, 2048, user.toUtf8().constData(),
+                                      nullptr, &primary),
+                 rnp_result_t(RNP_SUCCESS));
+        rnp_key_handle_t sub = nullptr;
+        QCOMPARE(rnp_key_get_subkey_at(primary, 0, &sub), rnp_result_t(RNP_SUCCESS));
+        ids << keyid(primary);
+        fingerprints << fingerprint(primary) << fingerprint(sub);
+        collections << keyid(primary) << keyid(primary);
+        rnp_key_handle_destroy(sub);
+        rnp_key_handle_destroy(primary);
+    }
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/pubring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/secring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_SECRET_KEYS));
+    rnp_ffi_destroy(ffi);
+
+    Plugin plugin;
+    QVector<Secrets::Secret::Identifier> identifiers;
+    QCOMPARE(plugin.findSecrets(all ? QStringLiteral("import") : ids.at(0),
+                                Secrets::Secret::FilterData(),
+                                Secrets::StoragePlugin::OperatorAnd, &identifiers).code(),
+             Secrets::Result::Succeeded);
+    QStringList names;
+    QStringList collectionNames;
+    for (const Secrets::Secret::Identifier &identifier : identifiers) {
+        names << identifier.name();
+        collectionNames << identifier.collectionName();
+    }
+    if (!all) {
+        fingerprints = fingerprints.mid(0, 2);
+        collections = collections.mid(0, 2);
+    }
+    QCOMPARE(names, fingerprints);
+    QCOMPARE(collectionNames, collections);
+}
+
 void tst_Rnp::keyringSaved_data()
 {
     QTest::addColumn<bool>("created");
@@ -690,6 +820,149 @@ void tst_Rnp::importCreatesHome()
     pub.sort();
     imported.sort();
     QCOMPARE(pub, imported);
+}
+
+void tst_Rnp::capabilityFilters_data()
+{
+    QTest::addColumn<QString>("filter");
+    QTest::addColumn<QString>("value");
+    QTest::addColumn<QStringList>("expected");
+
+    QTest::newRow("canSign true") << QStringLiteral("canSign") << QStringLiteral("true")
+                                  << (QStringList() << "rsa" << "ed25519");
+    QTest::newRow("canSign false") << QStringLiteral("canSign") << QStringLiteral("false")
+                                   << (QStringList() << "rsa sub" << "cv25519"
+                                       << "contact" << "contact sub");
+    QTest::newRow("canEncrypt true") << QStringLiteral("canEncrypt") << QStringLiteral("true")
+                                     << (QStringList() << "rsa sub" << "cv25519"
+                                         << "contact sub");
+    QTest::newRow("canEncrypt false") << QStringLiteral("canEncrypt") << QStringLiteral("false")
+                                      << (QStringList() << "rsa" << "ed25519" << "contact");
+}
+
+// Own RSA and Ed25519 keys, and the public key of a contact.
+void tst_Rnp::capabilityFilters()
+{
+    QFETCH(QString, filter);
+    QFETCH(QString, value);
+    QFETCH(QStringList, expected);
+
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t rsa = nullptr;
+    QCOMPARE(rnp_generate_key_rsa(ffi, 2048, 2048, "RSA <rsa@example.invalid>", nullptr, &rsa),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t ed25519 = nullptr;
+    QCOMPARE(rnp_generate_key_25519(ffi, "Ed25519 <ed25519@example.invalid>", nullptr,
+                                    &ed25519),
+             rnp_result_t(RNP_SUCCESS));
+    QString contactId;
+    QStringList contact;
+    const QByteArray data = exportedKey(RNP_KEY_EXPORT_PUBLIC, &contactId, &contact);
+    QVERIFY(!data.isEmpty());
+    rnp_input_t in = nullptr;
+    QCOMPARE(rnp_input_from_memory(&in, (const uint8_t*)data.data(), data.length(), false),
+             rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_import_keys(ffi, in, RNP_LOAD_SAVE_PUBLIC_KEYS, nullptr),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_input_destroy(in);
+
+    QMap<QString, QString> fingerprints;
+    rnp_key_handle_t sub = nullptr;
+    fingerprints.insert(QStringLiteral("rsa"), fingerprint(rsa));
+    QCOMPARE(rnp_key_get_subkey_at(rsa, 0, &sub), rnp_result_t(RNP_SUCCESS));
+    fingerprints.insert(QStringLiteral("rsa sub"), fingerprint(sub));
+    rnp_key_handle_destroy(sub);
+    fingerprints.insert(QStringLiteral("ed25519"), fingerprint(ed25519));
+    QCOMPARE(rnp_key_get_subkey_at(ed25519, 0, &sub), rnp_result_t(RNP_SUCCESS));
+    fingerprints.insert(QStringLiteral("cv25519"), fingerprint(sub));
+    rnp_key_handle_destroy(sub);
+    fingerprints.insert(QStringLiteral("contact"), contact.at(0));
+    fingerprints.insert(QStringLiteral("contact sub"), contact.at(1));
+    rnp_key_handle_destroy(ed25519);
+    rnp_key_handle_destroy(rsa);
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/pubring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/secring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_SECRET_KEYS));
+    rnp_ffi_destroy(ffi);
+
+    Plugin plugin;
+    Secrets::Secret::FilterData filterData;
+    filterData.insert(filter, value);
+    QVector<Secrets::Secret::Identifier> identifiers;
+    QCOMPARE(plugin.findSecrets(QStringLiteral("import"), filterData,
+                                Secrets::StoragePlugin::OperatorAnd, &identifiers).code(),
+             Secrets::Result::Succeeded);
+    QStringList found;
+    for (const Secrets::Secret::Identifier &identifier : identifiers)
+        found << identifier.name();
+    found.sort();
+    QStringList wanted;
+    for (const QString &label : expected)
+        wanted << fingerprints.value(label);
+    wanted.sort();
+    QCOMPARE(found, wanted);
+}
+
+void tst_Rnp::keyAlgorithm_data()
+{
+    QTest::addColumn<QByteArray>("primaryAlg");
+    QTest::addColumn<QByteArray>("subkeyAlg");
+    QTest::addColumn<QByteArray>("primaryCurve");
+    QTest::addColumn<QByteArray>("subkeyCurve");
+    QTest::addColumn<int>("primaryAlgorithm");
+    QTest::addColumn<int>("subkeyAlgorithm");
+
+    QTest::newRow("RSA") << QByteArray("RSA") << QByteArray("RSA")
+                         << QByteArray() << QByteArray()
+                         << int(Crypto::CryptoManager::AlgorithmRsa)
+                         << int(Crypto::CryptoManager::AlgorithmRsa);
+    QTest::newRow("Ed25519") << QByteArray("EDDSA") << QByteArray("ECDH")
+                             << QByteArray() << QByteArray("Curve25519")
+                             << int(Crypto::CryptoManager::AlgorithmEdDsa)
+                             << int(Crypto::CryptoManager::AlgorithmEcDh);
+    QTest::newRow("NIST P-256") << QByteArray("ECDSA") << QByteArray("ECDH")
+                                << QByteArray("NIST P-256") << QByteArray("NIST P-256")
+                                << int(Crypto::CryptoManager::AlgorithmEcDsa)
+                                << int(Crypto::CryptoManager::AlgorithmEcDh);
+}
+
+void tst_Rnp::keyAlgorithm()
+{
+    QFETCH(QByteArray, primaryAlg);
+    QFETCH(QByteArray, subkeyAlg);
+    QFETCH(QByteArray, primaryCurve);
+    QFETCH(QByteArray, subkeyCurve);
+    QFETCH(int, primaryAlgorithm);
+    QFETCH(int, subkeyAlgorithm);
+
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG), rnp_result_t(RNP_SUCCESS));
+    const uint32_t bits = primaryAlg == "RSA" ? 2048 : 0;
+    rnp_key_handle_t primary = nullptr;
+    QCOMPARE(rnp_generate_key_ex(ffi, primaryAlg.constData(), subkeyAlg.constData(), bits, bits,
+                                 primaryCurve.isEmpty() ? nullptr : primaryCurve.constData(),
+                                 subkeyCurve.isEmpty() ? nullptr : subkeyCurve.constData(),
+                                 "Test <test@example.invalid>", nullptr, &primary),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t sub = nullptr;
+    QCOMPARE(rnp_key_get_subkey_at(primary, 0, &sub), rnp_result_t(RNP_SUCCESS));
+    const QString primaryFp = fingerprint(primary);
+    const QString subkeyFp = fingerprint(sub);
+    rnp_key_handle_destroy(sub);
+    rnp_key_handle_destroy(primary);
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".gnupg/pubring.gpg"),
+                        RNP_KEYSTORE_GPG, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    rnp_ffi_destroy(ffi);
+
+    Plugin plugin;
+    const Crypto::Key key = plugin.m_rnp.publicKeyring().fromFingerprint(primaryFp)
+        .toCryptoKey(plugin.name());
+    QCOMPARE((int)key.algorithm(), primaryAlgorithm);
+    const Crypto::Key subkey = plugin.m_rnp.publicKeyring().fromFingerprint(subkeyFp)
+        .toCryptoKey(plugin.name());
+    QCOMPARE((int)subkey.algorithm(), subkeyAlgorithm);
 }
 
 QTEST_GUILESS_MAIN(tst_Rnp)
