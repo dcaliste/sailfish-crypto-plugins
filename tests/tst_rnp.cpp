@@ -758,10 +758,12 @@ void tst_Rnp::importAndStoreKey_data()
 {
     QTest::addColumn<uint>("flags");
     QTest::addColumn<int>("imports");
+    QTest::addColumn<bool>("fromFile");
 
-    QTest::newRow("public key") << uint(RNP_KEY_EXPORT_PUBLIC) << 1;
-    QTest::newRow("secret key") << uint(RNP_KEY_EXPORT_SECRET) << 1;
-    QTest::newRow("same key twice") << uint(RNP_KEY_EXPORT_SECRET) << 2;
+    QTest::newRow("public key") << uint(RNP_KEY_EXPORT_PUBLIC) << 1 << false;
+    QTest::newRow("secret key") << uint(RNP_KEY_EXPORT_SECRET) << 1 << false;
+    QTest::newRow("same key twice") << uint(RNP_KEY_EXPORT_SECRET) << 2 << false;
+    QTest::newRow("secret key from file") << uint(RNP_KEY_EXPORT_SECRET) << 1 << true;
 }
 
 // The keyring files hold the stored and the imported key while the
@@ -770,14 +772,22 @@ void tst_Rnp::importAndStoreKey()
 {
     QFETCH(uint, flags);
     QFETCH(int, imports);
+    QFETCH(bool, fromFile);
 
     QString id;
     QStringList stored;
     QVERIFY(generateKey(&id, &stored));
     QString importedId;
     QStringList imported;
-    const QByteArray data = exportedKey(flags, &importedId, &imported);
+    QByteArray data = exportedKey(flags, &importedId, &imported);
     QVERIFY(!data.isEmpty());
+    if (fromFile) {
+        QFile file(m_home->path() + QStringLiteral("/key.asc"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(data), qint64(data.size()));
+        file.close();
+        data = "file://" + file.fileName().toLocal8Bit();
+    }
 
     Plugin plugin;
     Crypto::Key key;
@@ -813,11 +823,14 @@ void tst_Rnp::importFailure_data()
     QTest::addColumn<bool>("keyData");
     QTest::addColumn<bool>("readable");
     QTest::addColumn<int>("errorCode");
+    QTest::addColumn<bool>("missingFile");
 
     QTest::newRow("no key") << false << true
-                            << int(Crypto::Result::CryptoPluginKeyImportError);
+                            << int(Crypto::Result::CryptoPluginKeyImportError) << false;
     QTest::newRow("unreadable keyring") << true << false
-                                        << int(Crypto::Result::StorageError);
+                                        << int(Crypto::Result::StorageError) << false;
+    QTest::newRow("missing file") << false << true
+                                  << int(Crypto::Result::CryptoPluginKeyImportError) << true;
 }
 
 // A failed import leaves the keyring file as it was.
@@ -826,6 +839,7 @@ void tst_Rnp::importFailure()
     QFETCH(bool, keyData);
     QFETCH(bool, readable);
     QFETCH(int, errorCode);
+    QFETCH(bool, missingFile);
 
     QString id;
     QStringList fingerprints;
@@ -843,6 +857,8 @@ void tst_Rnp::importFailure()
     QStringList imported;
     const QByteArray data = keyData
         ? exportedKey(RNP_KEY_EXPORT_PUBLIC, &importedId, &imported)
+        : missingFile
+        ? "file://" + m_home->path().toLocal8Bit() + "/missing.asc"
         : QByteArray("not a key");
 
     Plugin plugin;
