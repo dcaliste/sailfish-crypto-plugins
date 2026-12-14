@@ -168,8 +168,15 @@ QStringList Rnp::importKeys(const QByteArray &data)
     rnp_input_t in = nullptr;
     char *json = nullptr;
     QJsonDocument keys;
-    if ((res = rnp_input_from_memory(&in, (const uint8_t*)data.data(), data.length(), false))) {
-        qCWarning(lcRnp) << "cannot create memory buffer from data." << res;
+    // As for the GnuPG plugin, data starting with file:// names the file to read.
+    if (data.startsWith("file://")) {
+        const QByteArray path = data.mid(7);
+        res = rnp_input_from_path(&in, path.constData());
+    } else {
+        res = rnp_input_from_memory(&in, (const uint8_t*)data.data(), data.length(), false);
+    }
+    if (res) {
+        qCWarning(lcRnp) << "cannot read key data." << res;
         goto out;
     }
     if ((res = rnp_import_keys(m_ffi, in, RNP_LOAD_SAVE_PUBLIC_KEYS
