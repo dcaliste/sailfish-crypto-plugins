@@ -642,6 +642,8 @@ void tst_Rnp::keyringSaved()
 
     const QStringList saved = failing ? fingerprints : QStringList() << fingerprints.at(0);
     QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS), saved);
+    QCOMPARE(QDir(m_home->path() + QStringLiteral("/.rnp")).entryList(QDir::Files | QDir::Hidden),
+             QStringList() << QStringLiteral("pubring.kbx") << QStringLiteral("secring.kbx"));
     QCOMPARE(QFile::permissions(path), QFile::ReadOwner | QFile::WriteOwner
              | QFile::ReadUser | QFile::WriteUser);
 }

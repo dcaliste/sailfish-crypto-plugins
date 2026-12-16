@@ -12,7 +12,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -780,12 +779,6 @@ Rnp::Keyring::Keyring(const Rnp *rnp, Rnp::Keyring::Level level)
         qCWarning(lcRnp) << "cannot load keyring, error code:" << res;
 }
 
-static bool appendTo(void *app_ctx, const void *buf, size_t len)
-{
-    ((QByteArray*)app_ctx)->append((const char*)buf, len);
-    return true;
-}
-
 Rnp::Keyring::~Keyring()
 {
     if (m_modified) {
@@ -804,45 +797,35 @@ bool Rnp::Keyring::save()
         format = RNP_KEYSTORE_GPG;
     }
 
-    uint32_t flags = m_level == PUBLIC ? RNP_LOAD_SAVE_PUBLIC_KEYS : RNP_LOAD_SAVE_SECRET_KEYS;
-    QByteArray data;
-    rnp_output_t keyout = nullptr;
-    bool saved = false;
-    if (rnp_output_to_callback(&keyout, appendTo, nullptr, &data) == RNP_SUCCESS) {
-        const rnp_result_t res = rnp_save_keys(m_rnp->m_ffi, format, keyout, flags);
-        rnp_output_destroy(keyout);
-        // librnp takes a short write to a file for success, so the file
-        // is written here; on failure it stays as it was. commit() in
-        // Qt 5.6 does not see a failed flush, so flush() is checked.
-        // A new file is private, as librnp creates it.
-        const QString path = m_level == PUBLIC
-            ? m_rnp->m_publicKeyPath : m_rnp->m_secretKeyPath;
-        const bool exists = QFile::exists(path);
-        // A missing directory is created owner-only, as the file is.
-        const QString home = QFileInfo(path).absolutePath();
-        const bool created = !QDir(home).exists();
-        QSaveFile file(path);
-        if (res != RNP_SUCCESS
-            || (created && (!QDir().mkdir(home)
-                            || !QFile::setPermissions(home, QFileDevice::ReadOwner
-                                                      | QFileDevice::WriteOwner
-                                                      | QFileDevice::ExeOwner)))
-            || !file.open(QIODevice::WriteOnly)
-            || (!exists && !file.setPermissions(QFileDevice::ReadOwner
-                                                | QFileDevice::WriteOwner))
-            || file.write(data) != data.size()
-            || !file.flush()
-            || !file.commit()) {
-            qCWarning(lcRnp) << "cannot save keyring" << file.fileName() << res
-                             << file.errorString();
-        } else {
-            saved = true;
-        }
+    const uint32_t flags = m_level == PUBLIC
+        ? RNP_LOAD_SAVE_PUBLIC_KEYS : RNP_LOAD_SAVE_SECRET_KEYS;
+    const QString path = m_level == PUBLIC
+        ? m_rnp->m_publicKeyPath : m_rnp->m_secretKeyPath;
+    // A missing directory is created owner-only, as librnp does the file.
+    const QString home = QFileInfo(path).absolutePath();
+    if (!QDir(home).exists()
+        && (!QDir().mkdir(home)
+            || !QFile::setPermissions(home, QFileDevice::ReadOwner
+                                      | QFileDevice::WriteOwner
+                                      | QFileDevice::ExeOwner))) {
+        qCWarning(lcRnp) << "cannot create" << home;
+        return false;
     }
-    if (saved)
-        m_modified = false;
 
-    return saved;
+    // librnp writes to a temporary file, renamed when it is finished.
+    rnp_output_t keyout = nullptr;
+    rnp_result_t res;
+    if ((res = rnp_output_to_file(&keyout, path.toUtf8().constData(),
+                                  RNP_OUTPUT_FILE_OVERWRITE | RNP_OUTPUT_FILE_RANDOM))
+        || (res = rnp_save_keys(m_rnp->m_ffi, format, keyout, flags))
+        || (res = rnp_output_finish(keyout))) {
+        qCWarning(lcRnp) << "cannot save keyring" << path << res;
+    } else {
+        m_modified = false;
+    }
+    rnp_output_destroy(keyout);
+
+    return res == RNP_SUCCESS;
 }
 
 bool Rnp::Keyring::isValid() const
