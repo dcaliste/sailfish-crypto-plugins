@@ -89,6 +89,8 @@ private slots:
     void removeOtherSubkey();
     void decryptSigned_data();
     void decryptSigned();
+    void decryptEmpty_data();
+    void decryptEmpty();
     void verifySubkeySignature();
     void keyMetadata_data();
     void keyMetadata();
@@ -430,6 +432,63 @@ void tst_Rnp::decryptSigned()
     QCOMPARE(signatures.size(), 1);
     QCOMPARE(int(signatures.at(0).status), status);
     QCOMPARE(signatures.at(0).keyid, signerId);
+}
+
+void tst_Rnp::decryptEmpty_data()
+{
+    QTest::addColumn<bool>("sign");
+    QTest::addColumn<int>("status");
+
+    QTest::newRow("unsigned") << false << int(Crypto::CryptoManager::VerificationStatusUnknown);
+    QTest::newRow("signed") << true << int(Crypto::CryptoManager::VerificationSucceeded);
+}
+
+// An empty message is not a failure to decrypt.
+void tst_Rnp::decryptEmpty()
+{
+    QFETCH(bool, sign);
+    QFETCH(int, status);
+
+    QString id;
+    QStringList fingerprints;
+    QVERIFY(generateKey(&id, &fingerprints));
+    const Crypto::Key key(fingerprints.at(0), id, Plugin().name());
+
+    QByteArray message;
+    {
+        Plugin plugin;
+        const Rnp::Key recipients[] = {
+            plugin.m_rnp.publicKeyring().fromFingerprint(fingerprints.at(1)), Rnp::Key()};
+        const Rnp::Key signers[] = {
+            sign ? plugin.m_rnp.secretKeyring().fromFingerprint(fingerprints.at(0)) : Rnp::Key(),
+            Rnp::Key()};
+        message = plugin.m_rnp.encrypt(QByteArray(), recipients, signers, false);
+        QVERIFY(!message.isEmpty());
+    }
+
+    const auto decrypt = [&key] (const QByteArray &data, QByteArray *decrypted,
+                                 Crypto::CryptoManager::VerificationStatus *verification) {
+        return Plugin().decrypt(data, QByteArray(), key,
+                                Crypto::CryptoManager::BlockModeUnknown,
+                                Crypto::CryptoManager::EncryptionPaddingUnknown,
+                                QByteArray(), QByteArray(), QVariantMap(),
+                                decrypted, verification);
+    };
+    QByteArray decrypted;
+    Crypto::CryptoManager::VerificationStatus verification;
+    const Crypto::Result result = decrypt(message, &decrypted, &verification);
+    QVERIFY2(result.code() == Crypto::Result::Succeeded, qPrintable(result.errorMessage()));
+    QVERIFY(decrypted.isEmpty());
+    QCOMPARE(int(verification), status);
+
+    QByteArray damaged(message);
+    damaged[damaged.size() - 1] = damaged.at(damaged.size() - 1) ^ 1;
+    QCOMPARE(decrypt(damaged, &decrypted, &verification).errorCode(),
+             Crypto::Result::CryptoPluginDecryptionError);
+
+    QVERIFY(QFile::remove(m_home->path() + QStringLiteral("/.rnp/secring.kbx")));
+    QCOMPARE(decrypt(message, &decrypted, &verification).errorCode(),
+             Crypto::Result::CryptoPluginDecryptionError);
 }
 
 // A signature by a signing subkey, verified with a reference to its primary key.

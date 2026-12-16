@@ -491,12 +491,16 @@ QByteArray Rnp::decrypt(const QByteArray &data, QList<Rnp::Signature> *signers) 
     }
     uint8_t *buf;
     size_t len;
-    if ((res = rnp_op_verify_execute(op))
-        || (res = rnp_output_memory_get_buf(out, &buf, &len, false))) {
-        qCWarning(lcRnp) << "cannot decrypt or retrieve output." << res;
+    if ((res = rnp_op_verify_execute(op))) {
+        qCWarning(lcRnp) << "cannot decrypt." << res;
         goto out;
     }
-    ret = QByteArray((char*)buf, len);
+    // librnp has no buffer for an empty message: an error up to 0.18,
+    // a null pointer from 0.19.
+    if (rnp_output_memory_get_buf(out, &buf, &len, false) == RNP_SUCCESS && len > 0)
+        ret = QByteArray((char*)buf, len);
+    else
+        ret = QByteArray("");
     if (signers) {
         if (rnp_op_verify_get_signature_count(op, &len) == RNP_SUCCESS) {
             for (size_t i = 0; i < len; i++) {
