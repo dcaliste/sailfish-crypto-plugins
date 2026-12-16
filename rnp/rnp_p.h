@@ -103,6 +103,7 @@ class Q_DECL_EXPORT Rnp
     QList<Signature> verify(const QByteArray &data, const QByteArray &signature) const;
     QByteArray encrypt(const QByteArray &data, const Key recipients[],
                        const Key signers[], bool armor) const;
+    // Null on failure, empty but not null for an empty message.
     QByteArray decrypt(const QByteArray &data, QList<Signature> *signers = nullptr) const;
 
  private:
