@@ -705,7 +705,7 @@ Result RnpFfi::decrypt(const QByteArray &data,
 
     QList<Rnp::Signature> signers;
     *decrypted = m_rnp->decrypt(data, &signers);
-    if (decrypted->isEmpty()) {
+    if (decrypted->isNull()) {
         return Result(Result::CryptoPluginDecryptionError,
                       QStringLiteral("cannot decrypt data."));
     }
