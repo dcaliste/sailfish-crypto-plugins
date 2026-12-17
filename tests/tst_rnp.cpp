@@ -618,6 +618,9 @@ void tst_Rnp::keyringSaved()
     QFETCH(bool, created);
     QFETCH(bool, failing);
 
+    if (failing && rnp_version() < rnp_version_for(0, 19, 0))
+        QSKIP("librnp before 0.19 does not report a short write");
+
     QString id;
     QStringList fingerprints;
     QVERIFY(generateKey(&id, &fingerprints));
@@ -642,6 +645,8 @@ void tst_Rnp::keyringSaved()
 
     const QStringList saved = failing ? fingerprints : QStringList() << fingerprints.at(0);
     QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS), saved);
+    QCOMPARE(QDir(m_home->path() + QStringLiteral("/.rnp")).entryList(QDir::Files | QDir::Hidden),
+             QStringList() << QStringLiteral("pubring.kbx") << QStringLiteral("secring.kbx"));
     QCOMPARE(QFile::permissions(path), QFile::ReadOwner | QFile::WriteOwner
              | QFile::ReadUser | QFile::WriteUser);
 }
