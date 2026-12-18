@@ -202,6 +202,125 @@ QStringList Rnp::importKeys(const QByteArray &data)
     return ret;    
 }
 
+static QString fingerprintOf(rnp_key_handle_t key)
+{
+    QString fp;
+    char *fprint = nullptr;
+    if (key && rnp_key_get_fprint(key, &fprint) == RNP_SUCCESS) {
+        fp = QString::fromLatin1(fprint);
+        rnp_buffer_destroy(fprint);
+    }
+    return fp;
+}
+
+// Runs op, which is destroyed afterwards. A null password leaves the
+// key unprotected, an empty one protects it with the empty password.
+static rnp_result_t generate(rnp_op_generate_t op, uint32_t bits, qint64 expiration,
+                             const QByteArray &userId, const char *password,
+                             rnp_key_handle_t *key)
+{
+    rnp_result_t res;
+    if ((res = rnp_op_generate_set_bits(op, bits))
+        || (expiration >= 0
+            && (res = rnp_op_generate_set_expiration(op, uint32_t(expiration))))
+        || (!userId.isEmpty()
+            && (res = rnp_op_generate_set_userid(op, userId.constData())))
+        || (password
+            && (res = rnp_op_generate_set_protection_password(op, password)))
+        || (res = rnp_op_generate_execute(op))
+        || (res = rnp_op_generate_get_key(op, key))) {
+        qCWarning(lcRnp) << "cannot generate key." << res;
+    }
+    rnp_op_generate_destroy(op);
+    return res;
+}
+
+QString Rnp::generateKey(const QString &userId, uint32_t bits, qint64 expiration,
+                         const QByteArray &passphrase)
+{
+    if (!m_publicKeyring)
+        m_publicKeyring = new Keyring(this, Keyring::PUBLIC);
+    if (!m_secretKeyring)
+        m_secretKeyring = new Keyring(this, Keyring::SECRET);
+
+    QString fp;
+    rnp_op_generate_t op = nullptr;
+    rnp_key_handle_t primary = nullptr;
+    rnp_key_handle_t sub = nullptr;
+    // As rnp_generate_key_ex(), the primary key is protected once its
+    // subkey exists: adding the subkey would otherwise unlock it
+    // through unlock(). Protecting leaves a key unlocked.
+    if (rnp_op_generate_create(&op, m_ffi, RNP_ALGNAME_RSA)
+        || generate(op, bits, expiration, userId.toUtf8(), nullptr, &primary)
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary, RNP_ALGNAME_RSA)
+        || generate(op, bits, expiration, QByteArray(),
+                    passphrase.isEmpty() ? nullptr : passphrase.constData(), &sub)
+        || (!passphrase.isEmpty()
+            && (rnp_key_protect(primary, passphrase.constData(),
+                                nullptr, nullptr, nullptr, 0)
+                || rnp_key_lock(primary) || rnp_key_lock(sub)))) {
+        qCWarning(lcRnp) << "cannot generate key pair.";
+        if (primary)
+            rnp_key_remove(primary, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET
+                           | RNP_KEY_REMOVE_SUBKEYS);
+    } else {
+        fp = fingerprintOf(primary);
+        // The daemon does not destroy its plugins, so the keyrings are saved now.
+        if (!m_publicKeyring->save() || !m_secretKeyring->save()) {
+            rnp_key_remove(primary, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET
+                           | RNP_KEY_REMOVE_SUBKEYS);
+            // A public key already written goes again; if this fails
+            // too, a key without its secret part may stay on disk.
+            m_publicKeyring->save();
+            m_secretKeyring->save();
+            fp.clear();
+        }
+    }
+    if (sub)
+        rnp_key_handle_destroy(sub);
+    if (primary)
+        rnp_key_handle_destroy(primary);
+    return fp;
+}
+
+QString Rnp::generateSubkey(const Rnp::Key &primary, uint32_t bits, qint64 expiration,
+                            const QByteArray &passphrase)
+{
+    if (!m_publicKeyring)
+        m_publicKeyring = new Keyring(this, Keyring::PUBLIC);
+    if (!m_secretKeyring)
+        m_secretKeyring = new Keyring(this, Keyring::SECRET);
+
+    QString fp;
+    rnp_op_generate_t op = nullptr;
+    rnp_key_handle_t sub = nullptr;
+    // The subkey is protected with the passphrase of its primary key,
+    // also when that is empty.
+    const bool protect = primary.isProtected();
+    if ((protect && rnp_key_unlock(primary, passphrase.constData()))
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary, RNP_ALGNAME_RSA)
+        || generate(op, bits, expiration, QByteArray(),
+                    protect ? passphrase.constData() : nullptr, &sub)
+        || (protect && rnp_key_lock(sub))) {
+        qCWarning(lcRnp) << "cannot generate subkey.";
+        if (sub)
+            rnp_key_remove(sub, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET);
+    } else {
+        fp = fingerprintOf(sub);
+        if (!m_publicKeyring->save() || !m_secretKeyring->save()) {
+            rnp_key_remove(sub, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET);
+            m_publicKeyring->save();
+            m_secretKeyring->save();
+            fp.clear();
+        }
+    }
+    if (protect)
+        rnp_key_lock(primary);
+    if (sub)
+        rnp_key_handle_destroy(sub);
+    return fp;
+}
+
 QByteArray Rnp::sign(const QByteArray &data, const Rnp::Key key[], bool armor) const
 {
     QByteArray ret;
@@ -579,6 +698,12 @@ bool Rnp::Key::hasSecret() const
 {
     bool secret = false;
     return m_key && rnp_key_have_secret(m_key, &secret) == RNP_SUCCESS && secret;
+}
+
+bool Rnp::Key::isProtected() const
+{
+    bool prot = false;
+    return m_key && rnp_key_is_protected(m_key, &prot) == RNP_SUCCESS && prot;
 }
 
 QString Rnp::Key::keyid() const

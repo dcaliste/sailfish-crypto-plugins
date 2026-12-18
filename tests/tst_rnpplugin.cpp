@@ -18,6 +18,8 @@
 #include <Crypto/importstoredkeyrequest.h>
 #include <Crypto/storedkeyrequest.h>
 #include <Crypto/storedkeyidentifiersrequest.h>
+#include <Crypto/generatestoredkeyrequest.h>
+#include <Crypto/keypairgenerationparameters.h>
 #include <Crypto/signrequest.h>
 #include <Crypto/verifyrequest.h>
 #include <Crypto/encryptrequest.h>
@@ -44,6 +46,7 @@ private slots:
 
     void importUseRemove_data();
     void importUseRemove();
+    void generateUseRemove();
 
 private:
     bool startDaemon();
@@ -345,6 +348,149 @@ void tst_RnpPlugin::importUseRemove()
             QVERIFY(!pub.contains(fp));
             QVERIFY(!sec.contains(fp));
         }
+    }
+}
+
+static QStringList listedNames(Crypto::CryptoManager *cm, const QString &collection)
+{
+    Crypto::StoredKeyIdentifiersRequest skir;
+    skir.setManager(cm);
+    skir.setStoragePluginName(RNP_PLUGIN);
+    skir.setCollectionName(collection);
+    skir.startRequest();
+    skir.waitForFinished();
+    QStringList listed;
+    for (const Crypto::Key::Identifier &identifier : skir.identifiers())
+        listed << identifier.name();
+    listed.sort();
+    return listed;
+}
+
+// The daemon knows the collection of a generated key, named by its key
+// ID, only after a restart, so each step below follows one.
+void tst_RnpPlugin::generateUseRemove()
+{
+    const QByteArray plaintext("Test plaintext data");
+    QString id;
+    QStringList fingerprints;
+
+    {
+        Crypto::CryptoManager cm;
+        Crypto::RsaKeyPairGenerationParameters kpg;
+        kpg.setModulusLength(3072);
+        kpg.setCustomParameters({{"name", "Generated"}, {"email", "generated@example.invalid"},
+                                 {"emptyPassphrase", true}});
+        Crypto::Key keyTemplate;
+        keyTemplate.setIdentifier(Crypto::Key::Identifier(QStringLiteral("generated"),
+                                                          QStringLiteral("import"), RNP_PLUGIN));
+        Crypto::GenerateStoredKeyRequest gskr;
+        gskr.setManager(&cm);
+        gskr.setKeyTemplate(keyTemplate);
+        gskr.setKeyPairGenerationParameters(kpg);
+        gskr.setCryptoPluginName(RNP_PLUGIN);
+        gskr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(gskr.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(gskr.result().code(), Crypto::Result::Succeeded);
+        const Crypto::Key generated = gskr.generatedKeyReference();
+        id = generated.collectionName();
+        QVERIFY(!id.isEmpty());
+        fingerprints = savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS);
+        QCOMPARE(fingerprints.size(), 2);
+        QCOMPARE(fingerprints.at(0), generated.name());
+    }
+
+    QVERIFY(stopDaemon());
+    QVERIFY(startDaemon());
+
+    QString subkey;
+    {
+        Crypto::CryptoManager cm;
+        QStringList expected = fingerprints;
+        expected.sort();
+        QCOMPARE(listedNames(&cm, id), expected);
+
+        const Crypto::Key primary(fingerprints.at(0), id, RNP_PLUGIN);
+        Crypto::SignRequest sr;
+        sr.setManager(&cm);
+        sr.setKey(primary);
+        sr.setData(plaintext);
+        sr.setCryptoPluginName(RNP_PLUGIN);
+        sr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(sr.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(sr.result().code(), Crypto::Result::Succeeded);
+
+        Crypto::VerifyRequest vr;
+        vr.setManager(&cm);
+        vr.setKey(primary);
+        vr.setData(plaintext);
+        vr.setSignature(sr.signature());
+        vr.setCryptoPluginName(RNP_PLUGIN);
+        vr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(vr.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(vr.result().code(), Crypto::Result::Succeeded);
+        QCOMPARE(vr.verificationStatus(), Crypto::CryptoManager::VerificationSucceeded);
+
+        Crypto::RsaKeyPairGenerationParameters kpg;
+        kpg.setModulusLength(3072);
+        Crypto::Key keyTemplate;
+        keyTemplate.setIdentifier(Crypto::Key::Identifier(QStringLiteral("generated subkey"),
+                                                          id, RNP_PLUGIN));
+        Crypto::GenerateStoredKeyRequest gskr;
+        gskr.setManager(&cm);
+        gskr.setKeyTemplate(keyTemplate);
+        gskr.setKeyPairGenerationParameters(kpg);
+        gskr.setCryptoPluginName(RNP_PLUGIN);
+        gskr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(gskr.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(gskr.result().code(), Crypto::Result::Succeeded);
+        subkey = gskr.generatedKeyReference().name();
+        QCOMPARE(gskr.generatedKeyReference().collectionName(), id);
+        QVERIFY(!fingerprints.contains(subkey));
+        fingerprints << subkey;
+        QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
+                 fingerprints);
+    }
+
+    QVERIFY(stopDaemon());
+    QVERIFY(startDaemon());
+
+    {
+        Crypto::CryptoManager cm;
+        QStringList expected = fingerprints;
+        expected.sort();
+        QCOMPARE(listedNames(&cm, id), expected);
+
+        const Crypto::Key key(subkey, id, RNP_PLUGIN);
+        Crypto::EncryptRequest er;
+        er.setManager(&cm);
+        er.setKey(key);
+        er.setData(plaintext);
+        er.setCryptoPluginName(RNP_PLUGIN);
+        er.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(er.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(er.result().code(), Crypto::Result::Succeeded);
+
+        Crypto::DecryptRequest dr;
+        dr.setManager(&cm);
+        dr.setKey(key);
+        dr.setData(er.ciphertext());
+        dr.setCryptoPluginName(RNP_PLUGIN);
+        dr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(dr.status(), Crypto::Request::Finished, TIMEOUT);
+        QCOMPARE(dr.result().code(), Crypto::Result::Succeeded);
+        QCOMPARE(dr.plaintext(), plaintext);
+
+        Secrets::SecretManager sm;
+        Secrets::DeleteCollectionRequest dcr;
+        dcr.setManager(&sm);
+        dcr.setCollectionName(id);
+        dcr.setStoragePluginName(RNP_PLUGIN);
+        dcr.setUserInteractionMode(Secrets::SecretManager::PreventInteraction);
+        dcr.startRequest();
+        QTRY_COMPARE_WITH_TIMEOUT(dcr.status(), Secrets::Request::Finished, TIMEOUT);
+        QCOMPARE(dcr.result().code(), Secrets::Result::Succeeded);
+        QVERIFY(savedFingerprints(QStringLiteral("secring.kbx"),
+                                  RNP_LOAD_SAVE_SECRET_KEYS).isEmpty());
     }
 }
 
