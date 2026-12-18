@@ -13,7 +13,8 @@ target_link_libraries(rnp
 	Qt5::Core
 	PkgConfig::QMF
 	PkgConfig::SECRETS
-        PkgConfig::RNP)
+        PkgConfig::RNP
+	PkgConfig::MLITE)
 
 # Install the library
 install(TARGETS rnp

@@ -109,6 +109,7 @@ private slots:
     void capabilityFilters();
     void keyAlgorithm_data();
     void keyAlgorithm();
+    void checkPassphrase();
 
 private:
     QByteArray exportedKey(uint flags, QString *id, QStringList *fingerprints);
@@ -1035,6 +1036,31 @@ void tst_Rnp::keyAlgorithm()
     const Crypto::Key subkey = plugin.m_rnp.publicKeyring().fromFingerprint(subkeyFp)
         .toCryptoKey(plugin.name());
     QCOMPARE((int)subkey.algorithm(), subkeyAlgorithm);
+}
+
+// The passphrase cache keeps only a passphrase that unlocks the key.
+void tst_Rnp::checkPassphrase()
+{
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_KBX, RNP_KEYSTORE_KBX), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t primary = nullptr;
+    QCOMPARE(rnp_generate_key_25519(ffi, "Test <test@example.invalid>", "synthetic", &primary),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t sub = nullptr;
+    QCOMPARE(rnp_key_get_subkey_at(primary, 0, &sub), rnp_result_t(RNP_SUCCESS));
+
+    for (rnp_key_handle_t key : {primary, sub}) {
+        bool locked = false;
+        QVERIFY(!Rnp::checkPassphrase(key, QByteArrayLiteral("wrong")));
+        QVERIFY(!Rnp::checkPassphrase(key, QByteArray()));
+        QVERIFY(Rnp::checkPassphrase(key, QByteArrayLiteral("synthetic")));
+        QCOMPARE(rnp_key_is_locked(key, &locked), rnp_result_t(RNP_SUCCESS));
+        QVERIFY(locked);
+    }
+
+    rnp_key_handle_destroy(sub);
+    rnp_key_handle_destroy(primary);
+    rnp_ffi_destroy(ffi);
 }
 
 QTEST_GUILESS_MAIN(tst_Rnp)

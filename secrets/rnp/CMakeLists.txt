@@ -15,7 +15,8 @@ target_link_libraries(sailfishcrypto-rnp
 		PRIVATE
 	Qt5::Core
 	PkgConfig::SECRETS
-        PkgConfig::RNP)
+        PkgConfig::RNP
+	PkgConfig::MLITE)
 
 # Install the library
 install(TARGETS sailfishcrypto-rnp

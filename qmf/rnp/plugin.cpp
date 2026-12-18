@@ -97,7 +97,7 @@ QMailCrypto::SignatureResult QMailCryptoRNP::sign(QMailMessagePartContainer *par
         return QMailCrypto::UnknownError;
     }
 
-    Rnp rnp(Rnp::RNP_NATIVE);
+    Rnp rnp(Rnp::RNP_NATIVE, true);
 
     /* Fetch the secret keys. */
     Rnp::Key signers[keys.length() + 1];
@@ -187,7 +187,7 @@ QMailCrypto::DecryptionResult QMailCryptoRNP::decrypt(QMailMessagePartContainer 
     if (!body.contentAvailable())
         return QMailCrypto::DecryptionResult();
 
-    Rnp rnp(Rnp::RNP_NATIVE);
+    Rnp rnp(Rnp::RNP_NATIVE, true);
     const QByteArray decData = rnp.decrypt(body.body().data(QMailMessageBody::Decoded));
     QMailCrypto::DecryptionResult result;
     result.engine = QStringLiteral("librnp.so");

@@ -17,7 +17,8 @@ target_link_libraries(sailfishcrypto-rnp-test
 		PRIVATE
 	Qt5::Core
 	PkgConfig::SECRETS
-	PkgConfig::RNP)
+	PkgConfig::RNP
+	PkgConfig::MLITE)
 
 add_executable(tst_rnp tst_rnp.cpp ${PLUGIN_SRC})
 target_include_directories(tst_rnp PRIVATE
@@ -27,7 +28,8 @@ target_link_libraries(tst_rnp
 		PRIVATE
 	Qt5::Test
 	PkgConfig::SECRETS
-	PkgConfig::RNP)
+	PkgConfig::RNP
+	PkgConfig::MLITE)
 add_test(NAME tst_rnp COMMAND ${CMAKE_COMMAND} -E env
 	RNP_TEST_PLUGIN=$<TARGET_FILE:sailfishcrypto-rnp-test>
 	$<TARGET_FILE:tst_rnp>)

@@ -21,6 +21,7 @@ find_package(Qt5 ${QT_MIN_VERSION} COMPONENTS Core REQUIRED)
 pkg_check_modules(SECRETS sailfishsecrets sailfishsecretspluginapi sailfishcrypto sailfishcryptopluginapi IMPORTED_TARGET REQUIRED)
 pkg_check_modules(QMF QmfClient IMPORTED_TARGET REQUIRED)
 pkg_check_modules(RNP librnp IMPORTED_TARGET REQUIRED)
+pkg_check_modules(MLITE mlite5 IMPORTED_TARGET REQUIRED)
 
 add_subdirectory(secrets)
 add_subdirectory(qmf)
