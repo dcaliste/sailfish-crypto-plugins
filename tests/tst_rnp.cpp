@@ -91,6 +91,9 @@ private slots:
     void decryptSigned_data();
     void decryptSigned();
     void verifySubkeySignature();
+    void encryptToImportedKey();
+    void encryptWithoutEncryptionKey();
+    void signWithSigningSubkey();
     void keyMetadata_data();
     void keyMetadata();
     void findSecrets_data();
@@ -494,6 +497,142 @@ void tst_Rnp::verifySubkeySignature()
                            QVariantMap(), &status).code(),
              Crypto::Result::Succeeded);
     QCOMPARE(int(status), int(Crypto::CryptoManager::VerificationSucceeded));
+}
+
+// The key that import returns is the primary key; librnp encrypts to
+// its encryption subkey.
+void tst_Rnp::encryptToImportedKey()
+{
+    QString id;
+    QStringList fingerprints;
+    const QByteArray data = exportedKey(RNP_KEY_EXPORT_SECRET, &id, &fingerprints);
+    QVERIFY(!data.isEmpty());
+
+    Plugin plugin;
+    Crypto::Key key;
+    QCOMPARE(plugin.importAndStoreKey(data, Crypto::Key(), QByteArray(), QVariantMap(),
+                                      &key).code(),
+             Crypto::Result::Succeeded);
+    QCOMPARE(key.name(), fingerprints.at(0));
+    const Crypto::Key reference(key.name(), key.collectionName(), plugin.name());
+    const QByteArray plaintext("to the imported key");
+    QByteArray encrypted;
+    QByteArray tag;
+    QCOMPARE(plugin.encrypt(plaintext, QByteArray(), reference,
+                            Crypto::CryptoManager::BlockModeUnknown,
+                            Crypto::CryptoManager::EncryptionPaddingNone, QByteArray(),
+                            QVariantMap(), &encrypted, &tag).code(),
+             Crypto::Result::Succeeded);
+    QByteArray decrypted;
+    Crypto::CryptoManager::VerificationStatus status;
+    QCOMPARE(plugin.decrypt(encrypted, QByteArray(), reference,
+                            Crypto::CryptoManager::BlockModeUnknown,
+                            Crypto::CryptoManager::EncryptionPaddingNone, QByteArray(),
+                            QByteArray(), QVariantMap(), &decrypted, &status).code(),
+             Crypto::Result::Succeeded);
+    QCOMPARE(decrypted, plaintext);
+}
+
+// A key that cannot encrypt and has no encryption subkey is refused.
+void tst_Rnp::encryptWithoutEncryptionKey()
+{
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_KBX, RNP_KEYSTORE_KBX), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t primary = nullptr;
+    QCOMPARE(rnp_generate_key_rsa(ffi, 2048, 0, "Signer <signer@example.invalid>",
+                                  nullptr, &primary),
+             rnp_result_t(RNP_SUCCESS));
+    const QString id = keyid(primary);
+    const QString primaryFingerprint = fingerprint(primary);
+    rnp_key_handle_destroy(primary);
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".rnp/pubring.kbx"),
+                        RNP_KEYSTORE_KBX, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".rnp/secring.kbx"),
+                        RNP_KEYSTORE_KBX, RNP_LOAD_SAVE_SECRET_KEYS));
+    rnp_ffi_destroy(ffi);
+
+    Plugin plugin;
+    QByteArray encrypted;
+    QByteArray tag;
+    const Crypto::Result result
+        = plugin.encrypt(QByteArray("no recipient"), QByteArray(),
+                         Crypto::Key(primaryFingerprint, id, plugin.name()),
+                         Crypto::CryptoManager::BlockModeUnknown,
+                         Crypto::CryptoManager::EncryptionPaddingNone, QByteArray(),
+                         QVariantMap(), &encrypted, &tag);
+    QCOMPARE(result.code(), Crypto::Result::Failed);
+    QCOMPARE(result.errorCode(), Crypto::Result::CryptoPluginEncryptionError);
+    QVERIFY(encrypted.isEmpty());
+}
+
+// A primary key that only certifies signs with its signing subkey,
+// chosen by librnp.
+void tst_Rnp::signWithSigningSubkey()
+{
+    rnp_ffi_t ffi = nullptr;
+    QCOMPARE(rnp_ffi_create(&ffi, RNP_KEYSTORE_KBX, RNP_KEYSTORE_KBX), rnp_result_t(RNP_SUCCESS));
+    rnp_op_generate_t generate = nullptr;
+    QCOMPARE(rnp_op_generate_create(&generate, ffi, "RSA"), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_set_bits(generate, 2048), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_clear_usage(generate), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_add_usage(generate, "certify"), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_set_userid(generate, "Certifier <certifier@example.invalid>"),
+             rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_execute(generate), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t primary = nullptr;
+    QCOMPARE(rnp_op_generate_get_key(generate, &primary), rnp_result_t(RNP_SUCCESS));
+    rnp_op_generate_destroy(generate);
+    bool canSign = true;
+    QCOMPARE(rnp_key_allows_usage(primary, "sign", &canSign), rnp_result_t(RNP_SUCCESS));
+    QVERIFY(!canSign);
+    QCOMPARE(rnp_op_generate_subkey_create(&generate, ffi, primary, "RSA"),
+             rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_set_bits(generate, 2048), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_clear_usage(generate), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_add_usage(generate, "sign"), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_generate_execute(generate), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t sub = nullptr;
+    QCOMPARE(rnp_op_generate_get_key(generate, &sub), rnp_result_t(RNP_SUCCESS));
+    rnp_op_generate_destroy(generate);
+    const QString id = keyid(primary);
+    const QString subFingerprint = fingerprint(sub);
+    const QString primaryFingerprint = fingerprint(primary);
+    rnp_key_handle_destroy(sub);
+    rnp_key_handle_destroy(primary);
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".rnp/pubring.kbx"),
+                        RNP_KEYSTORE_KBX, RNP_LOAD_SAVE_PUBLIC_KEYS));
+    QVERIFY(saveKeyring(ffi, QStringLiteral(".rnp/secring.kbx"),
+                        RNP_KEYSTORE_KBX, RNP_LOAD_SAVE_SECRET_KEYS));
+
+    Plugin plugin;
+    Rnp::Key keys[2];
+    keys[0] = plugin.m_rnp.secretKeyring().key(
+        Crypto::Key(primaryFingerprint, id, plugin.name()));
+    const QByteArray data("signed through the primary key");
+    const QByteArray signature = plugin.m_rnp.sign(data, keys, false);
+    QVERIFY(!signature.isEmpty());
+
+    // The signature verifies and its issuer is the signing subkey.
+    rnp_input_t in = nullptr;
+    QCOMPARE(rnp_input_from_memory(&in, (const uint8_t*)data.data(), data.length(), false),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_input_t sig = nullptr;
+    QCOMPARE(rnp_input_from_memory(&sig, (const uint8_t*)signature.data(),
+                                   signature.length(), false),
+             rnp_result_t(RNP_SUCCESS));
+    rnp_op_verify_t verify = nullptr;
+    QCOMPARE(rnp_op_verify_detached_create(&verify, ffi, in, sig), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(rnp_op_verify_execute(verify), rnp_result_t(RNP_SUCCESS));
+    rnp_op_verify_signature_t vsig = nullptr;
+    QCOMPARE(rnp_op_verify_get_signature_at(verify, 0, &vsig), rnp_result_t(RNP_SUCCESS));
+    rnp_key_handle_t signer = nullptr;
+    QCOMPARE(rnp_op_verify_signature_get_key(vsig, &signer), rnp_result_t(RNP_SUCCESS));
+    QCOMPARE(fingerprint(signer), subFingerprint);
+    rnp_key_handle_destroy(signer);
+    rnp_op_verify_destroy(verify);
+    rnp_input_destroy(sig);
+    rnp_input_destroy(in);
+    rnp_ffi_destroy(ffi);
 }
 
 void tst_Rnp::keyMetadata_data()

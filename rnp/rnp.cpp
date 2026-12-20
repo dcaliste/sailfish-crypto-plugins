@@ -346,13 +346,9 @@ QByteArray Rnp::sign(const QByteArray &data, const Rnp::Key key[], bool armor) c
         qCWarning(lcRnp) << "cannot set armor status." << res;
         goto out;
     }
+    // librnp signs with the key or a usable signing subkey of it.
     for (uint i = 0; key[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canSign;
-        if ((res = rnp_key_allows_usage(key[i], "sign", &canSign)) || !canSign ) {
-            qCWarning(lcRnp) << "key cannot sign." << res;
-            goto out;
-        }
         if ((res = rnp_op_sign_add_signature(op, key[i], nullptr))) {
             qCWarning(lcRnp) << "cannot add key for signature." << res;
             goto out;
@@ -533,13 +529,9 @@ QByteArray Rnp::encrypt(const QByteArray &data, const Rnp::Key recipients[],
         qCWarning(lcRnp) << "cannot set armor status." << res;
         goto out;
     }
+    // librnp encrypts to the key or a usable encryption subkey of it.
     for (uint i = 0; recipients[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canEncrypt;
-        if ((res = rnp_key_allows_usage(recipients[i], "encrypt", &canEncrypt)) || !canEncrypt ) {
-            qCWarning(lcRnp) << "key cannot encrypt." << res;
-            goto out;
-        }
         if ((res = rnp_op_encrypt_add_recipient(op, recipients[i]))) {
             qCWarning(lcRnp) << "cannot add recipient key." << res;
             goto out;
@@ -547,11 +539,6 @@ QByteArray Rnp::encrypt(const QByteArray &data, const Rnp::Key recipients[],
     }
     for (uint i = 0; signers[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canSign;
-        if ((res = rnp_key_allows_usage(signers[i], "sign", &canSign)) || !canSign ) {
-            qCWarning(lcRnp) << "key cannot sign." << res;
-            goto out;
-        }
         if ((res = rnp_op_encrypt_add_signature(op, signers[i], nullptr))) {
             qCWarning(lcRnp) << "cannot add signature key." << res;
             goto out;
