@@ -146,15 +146,8 @@ static Result generationParameters(const KeyPairGenerationParameters &kpgParams,
     if (expire != custom.constEnd()) {
         bool ok = false;
         qulonglong seconds = 0;
-        if (expire->type() == QVariant::String) {
+        if (expire->type() == QVariant::String)
             seconds = expirationSeconds(expire->toString(), &ok);
-        } else if (expire->type() == QVariant::Int || expire->type() == QVariant::LongLong) {
-            const qlonglong value = expire->toLongLong(&ok);
-            ok = ok && value >= 0;
-            seconds = qulonglong(value);
-        } else if (expire->type() == QVariant::UInt || expire->type() == QVariant::ULongLong) {
-            seconds = expire->toULongLong(&ok);
-        }
         // The key must expire within OpenPGP's 32-bit timestamps: librnp
         // adds creation and expiration in 32 bits when it verifies.
         const qulonglong now = qulonglong(QDateTime::currentMSecsSinceEpoch() / 1000);

@@ -1083,20 +1083,23 @@ void tst_Rnp::generateAndStoreKey_data()
     QTest::addColumn<QVariantMap>("params");
     QTest::addColumn<QByteArray>("passphrase");
     QTest::addColumn<uint>("expiration");
+    QTest::addColumn<uint>("bits");
 
     const QVariantMap user{{"name", "Test"}, {"email", "test@example.invalid"}};
     QVariantMap params = user;
     params.insert("passphrase", "synthetic-generate");
     QTest::newRow("protected") << false << params << QByteArray("synthetic-generate")
-                               << uint(2 * 365 * 24 * 60 * 60);
+                               << uint(2 * 365 * 24 * 60 * 60) << 3072u;
     params = user;
     params.insert("emptyPassphrase", true);
-    params.insert("expire", 3600);
-    QTest::newRow("unprotected") << false << params << QByteArray() << uint(3600);
+    params.insert("expire", "3600");
+    QTest::newRow("unprotected") << false << params << QByteArray() << uint(3600) << 3072u;
+    QTest::newRow("RSA 4096") << false << params << QByteArray() << uint(3600) << 4096u;
     params = user;
     params.insert("passphrase", "");
     params.insert("expire", "0");
-    QTest::newRow("custom, empty passphrase") << true << params << QByteArray() << uint(0);
+    QTest::newRow("custom, empty passphrase") << true << params << QByteArray() << uint(0)
+                                              << 3072u;
     // As rnpkeys --expiration.
     const QList<QPair<QString, uint>> notations{
         {"2y", 2u * 365 * 24 * 60 * 60}, {"6M", 6u * 31 * 24 * 60 * 60},
@@ -1107,15 +1110,15 @@ void tst_Rnp::generateAndStoreKey_data()
         params.insert("emptyPassphrase", true);
         params.insert("expire", notation.first);
         QTest::newRow(qPrintable(QStringLiteral("expire %1").arg(notation.first)))
-            << false << params << QByteArray() << notation.second;
+            << false << params << QByteArray() << notation.second << 3072u;
     }
     // The latest expiry within 32-bit timestamps, an hour before the end.
     const uint latest = std::numeric_limits<uint32_t>::max()
         - uint(QDateTime::currentMSecsSinceEpoch() / 1000) - 3600;
     params = user;
     params.insert("emptyPassphrase", true);
-    params.insert("expire", latest);
-    QTest::newRow("expire before 2106") << false << params << QByteArray() << latest;
+    params.insert("expire", QString::number(latest));
+    QTest::newRow("expire before 2106") << false << params << QByteArray() << latest << 3072u;
 }
 
 void tst_Rnp::expirationDate_data()
@@ -1165,13 +1168,14 @@ void tst_Rnp::generateAndStoreKey()
     QFETCH(QVariantMap, params);
     QFETCH(QByteArray, passphrase);
     QFETCH(uint, expiration);
+    QFETCH(uint, bits);
 
     Crypto::KeyPairGenerationParameters kpg;
     if (custom) {
         kpg.setKeyPairType(Crypto::KeyPairGenerationParameters::KeyPairCustom);
         kpg.setCustomParameters(params);
     } else {
-        kpg = rsaParameters(3072, params);
+        kpg = rsaParameters(bits, params);
     }
 
     logMessages.clear();
@@ -1205,9 +1209,9 @@ void tst_Rnp::generateAndStoreKey()
     QCOMPARE(rnp_key_allows_usage(sub, "sign", &allowed), rnp_result_t(RNP_SUCCESS));
     QVERIFY(!allowed);
     for (rnp_key_handle_t handle : {rnp_key_handle_t(primary), rnp_key_handle_t(sub)}) {
-        uint32_t bits = 0;
-        QCOMPARE(rnp_key_get_bits(handle, &bits), rnp_result_t(RNP_SUCCESS));
-        QCOMPARE(bits, uint32_t(3072));
+        uint32_t keyBits = 0;
+        QCOMPARE(rnp_key_get_bits(handle, &keyBits), rnp_result_t(RNP_SUCCESS));
+        QCOMPARE(keyBits, uint32_t(bits));
         uint32_t expires = 1;
         QCOMPARE(rnp_key_get_expiration(handle, &expires), rnp_result_t(RNP_SUCCESS));
         QCOMPARE(expires, uint32_t(expiration));
@@ -1291,7 +1295,8 @@ void tst_Rnp::generationRefused_data()
                                    QVariant("60\n"), QVariant("1x"), QVariant("2y1"),
                                    QVariant("1.5"), QVariant("136y"), QVariant("137y"), QVariant("4294967296"),
                                    QVariant("2020-01-01"), QVariant("2030-02-30"),
-                                   QVariant(-1), QVariant(qulonglong(1) << 32), QVariant(1.5)}) {
+                                   QVariant(3600), QVariant(-1), QVariant(qulonglong(1) << 32),
+                                   QVariant(1.5)}) {
         params = user;
         params.insert("expire", expire);
         QTest::newRow(qPrintable(QStringLiteral("expire %1 %2")
@@ -1301,8 +1306,8 @@ void tst_Rnp::generationRefused_data()
             << rsaParameters(3072, params);
     }
     params = user;
-    params.insert("expire", uint(std::numeric_limits<uint32_t>::max()
-                                 - uint(QDateTime::currentMSecsSinceEpoch() / 1000) + 1));
+    params.insert("expire", QString::number(std::numeric_limits<uint32_t>::max()
+                                            - uint(QDateTime::currentMSecsSinceEpoch() / 1000) + 1));
     QTest::newRow("expire after 2106") << rsaParameters(3072, params);
     params = user;
     params.insert("passphrase", QByteArray("pass\0word", 9));
@@ -1472,15 +1477,21 @@ void tst_Rnp::subkeyOfProtectedKey()
 void tst_Rnp::generationNotSaved_data()
 {
     QTest::addColumn<bool>("subkey");
+    QTest::addColumn<bool>("publicSaved");
 
-    QTest::newRow("new key") << false;
-    QTest::newRow("subkey") << true;
+    QTest::newRow("new key") << false << false;
+    QTest::newRow("subkey") << true << false;
+    QTest::newRow("new key, public keyring saved") << false << true;
+    QTest::newRow("subkey, public keyring saved") << true << true;
 }
 
-// A key that cannot be saved, here on a file size limit, is not kept.
+// A key that cannot be saved is not kept: on a file size limit neither
+// keyring is written; with a directory in place of the secret keyring,
+// the public keyring is written and then rewritten without the key.
 void tst_Rnp::generationNotSaved()
 {
     QFETCH(bool, subkey);
+    QFETCH(bool, publicSaved);
 
     QString id;
     QStringList fingerprints;
@@ -1505,9 +1516,15 @@ void tst_Rnp::generationNotSaved()
         Plugin plugin;
         QVERIFY(plugin.m_rnp.publicKeyring().isValid());
         QVERIFY(plugin.m_rnp.secretKeyring().isValid());
-        struct rlimit low = limit.saved;
-        low.rlim_cur = 256;
-        QCOMPARE(setrlimit(RLIMIT_FSIZE, &low), 0);
+        const QString secring = m_home->path() + QStringLiteral("/.rnp/secring.kbx");
+        if (publicSaved) {
+            QVERIFY(QFile::remove(secring));
+            QVERIFY(QDir().mkdir(secring));
+        } else {
+            struct rlimit low = limit.saved;
+            low.rlim_cur = 256;
+            QCOMPARE(setrlimit(RLIMIT_FSIZE, &low), 0);
+        }
         Crypto::Key key;
         result = plugin.generateAndStoreKey(keyTemplate,
                                             rsaParameters(3072, {{"name", "Test"},
@@ -1517,6 +1534,8 @@ void tst_Rnp::generationNotSaved()
                                             QVariantMap(), &key);
         kept = plugin.m_rnp.publicKeyring().key(id).fingerprints();
         kept.prepend(plugin.m_rnp.publicKeyring().keyids().join(QLatin1Char(',')));
+        if (publicSaved)
+            QVERIFY(QDir().rmdir(secring));
     }
 
     QCOMPARE(result.code(), Crypto::Result::Failed);
@@ -1524,8 +1543,11 @@ void tst_Rnp::generationNotSaved()
     QCOMPARE(kept, QStringList() << id << fingerprints);
     QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS),
              fingerprints);
-    QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
-             fingerprints);
+    if (publicSaved)
+        QVERIFY(!QFile::exists(m_home->path() + QStringLiteral("/.rnp/secring.kbx")));
+    else
+        QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
+                 fingerprints);
 }
 
 QTEST_GUILESS_MAIN(tst_Rnp)
