@@ -8,8 +8,6 @@
 #include "rnp_p.h"
 #include "rnpffi.h"
 
-#include <QTemporaryDir>
-
 #include <QDateTime>
 #include <QRegularExpression>
 #include <limits>
@@ -197,29 +195,13 @@ Result RnpFfi::generateKey(const Key &keyTemplate,
                            const QVariantMap &customParameters,
                            Key *key)
 {
+    Q_UNUSED(keyTemplate);
+    Q_UNUSED(kpgParams);
     Q_UNUSED(skdfParams);
     Q_UNUSED(customParameters);
-
-    if (keyTemplate.collectionName().isEmpty()) {
-        QTemporaryDir tmp;
-        if (!tmp.isValid()) {
-            return Result(Result::CryptoPluginKeyGenerationError,
-                          QStringLiteral("cannot create temporary directory: %1.").arg(tmp.errorString()));
-        }
-        Result result; // = generateKey(keyTemplate, kpgParams, key, tmp.path());
-        if (result.code() == Result::Succeeded) {
-            tmp.setAutoRemove(false);
-        }
-        return result;
-    } else {
-        if (keyTemplate.filterData("Ephemeral-Home").isEmpty()) {
-            return Result(Result::CryptoPluginKeyGenerationError,
-                          QStringLiteral("cannot create subkey for %1: no home in template.").arg(keyTemplate.collectionName()));
-        }
-        // return generateSubkey(keyTemplate, kpgParams,
-        //                       key, keyTemplate.filterData("Ephemeral-Home"));
-        return Result();
-    }
+    Q_UNUSED(key);
+    return Result(Result::OperationNotSupportedError,
+                  QStringLiteral("The RNP plugin cannot return keys; keys must be stored in the RNP plugin."));
 }
 
 Result RnpFfi::generateAndStoreKey(const Key &keyTemplate,
@@ -430,17 +412,12 @@ Result RnpFfi::importKey(const QByteArray &data,
                          const QVariantMap &customParameters,
                          Key *importedKey)
 {
-    QTemporaryDir tmp;
-    if (!tmp.isValid()) {
-        return Result(Result::CryptoPluginKeyImportError,
-                      QStringLiteral("cannot create temporary directory: %1.").arg(tmp.errorString()));
-    }
-    // Result result = importKey(data, passphrase, customParameters, importedKey, tmp.path());
-    // if (result.code() == Result::Succeeded) {
-    //     tmp.setAutoRemove(false);
-    // }
-    // return result;
-    return Result();
+    Q_UNUSED(data);
+    Q_UNUSED(passphrase);
+    Q_UNUSED(customParameters);
+    Q_UNUSED(importedKey);
+    return Result(Result::OperationNotSupportedError,
+                  QStringLiteral("The RNP plugin cannot return keys; keys must be stored in the RNP plugin."));
 }
 
 Result RnpFfi::importAndStoreKey(const QByteArray &data,

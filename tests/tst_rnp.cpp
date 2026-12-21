@@ -126,6 +126,8 @@ private slots:
     void subkeyOfProtectedKey();
     void generationNotSaved_data();
     void generationNotSaved();
+    void notStoredRefused_data();
+    void notStoredRefused();
 
 private:
     QByteArray exportedKey(uint flags, QString *id, QStringList *fingerprints);
@@ -1687,6 +1689,76 @@ void tst_Rnp::generationNotSaved()
     else
         QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
                  fingerprints);
+}
+
+void tst_Rnp::notStoredRefused_data()
+{
+    QTest::addColumn<bool>("import");
+    QTest::addColumn<Crypto::Key>("keyTemplate");
+
+    QTest::newRow("generateKey") << false << importTemplate();
+    QTest::newRow("generateKey without collection") << false << Crypto::Key();
+    QTest::newRow("importKey") << true << Crypto::Key();
+}
+
+// Keys that are not stored are refused: no key is returned or kept.
+void tst_Rnp::notStoredRefused()
+{
+    QFETCH(bool, import);
+    QFETCH(Crypto::Key, keyTemplate);
+
+    QString id;
+    QStringList stored;
+    QVERIFY(generateKey(&id, &stored));
+    QString importedId;
+    QStringList imported;
+    const QByteArray data = exportedKey(RNP_KEY_EXPORT_SECRET, &importedId, &imported);
+    QVERIFY(!data.isEmpty());
+    const QString tmp = m_home->path() + QStringLiteral("/tmp");
+    QVERIFY(QDir().mkpath(tmp));
+    const QByteArray oldTmp = qgetenv("TMPDIR");
+    qputenv("TMPDIR", tmp.toLocal8Bit());
+    const QStringList home = QDir(m_home->path() + QStringLiteral("/.rnp")).entryList();
+
+    Plugin plugin;
+    const Crypto::Key untouched(QStringLiteral("untouched"), QStringLiteral("output"),
+                                plugin.name());
+    Crypto::Key key(untouched);
+    Crypto::Result result;
+    if (import) {
+        result = plugin.importKey(data, QByteArray(), QVariantMap(), &key);
+    } else {
+        result = plugin.generateKey(keyTemplate, rsaParameters(2048, {{"name", "Test"}}),
+                                    Crypto::KeyDerivationParameters(), QVariantMap(), &key);
+    }
+    if (oldTmp.isNull())
+        qunsetenv("TMPDIR");
+    else
+        qputenv("TMPDIR", oldTmp);
+    QVERIFY(QDir(tmp).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty());
+    QCOMPARE(result.code(), Crypto::Result::Failed);
+    QCOMPARE(result.errorCode(), Crypto::Result::OperationNotSupportedError);
+    QCOMPARE(result.errorMessage(),
+             QStringLiteral("The RNP plugin cannot return keys; keys must be stored in the RNP plugin."));
+    QCOMPARE(key, untouched);
+    QCOMPARE(QDir(m_home->path() + QStringLiteral("/.rnp")).entryList(), home);
+
+    QVector<Crypto::Key::Identifier> identifiers;
+    QCOMPARE(plugin.storedKeyIdentifiers(QString(), QVariantMap(), &identifiers).code(),
+             Crypto::Result::Succeeded);
+    QStringList names;
+    for (const Crypto::Key::Identifier &identifier : identifiers)
+        names << identifier.name();
+    names.sort();
+    QStringList expected = stored;
+    expected.sort();
+    QCOMPARE(names, expected);
+    QStringList pub = savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS);
+    pub.sort();
+    QCOMPARE(pub, expected);
+    QStringList sec = savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS);
+    sec.sort();
+    QCOMPARE(sec, expected);
 }
 
 QTEST_GUILESS_MAIN(tst_Rnp)
