@@ -1627,8 +1627,9 @@ void tst_Rnp::generationNotSaved_data()
 }
 
 // A key that cannot be saved is not kept: on a file size limit neither
-// keyring is written; with a directory in place of the secret keyring,
-// the public keyring is written and then rewritten without the key.
+// keyring is written; with a directory that is not empty in place of the
+// secret keyring, the public keyring is written and then rewritten without
+// the key.
 void tst_Rnp::generationNotSaved()
 {
     QFETCH(bool, subkey);
@@ -1660,7 +1661,7 @@ void tst_Rnp::generationNotSaved()
         const QString secring = m_home->path() + QStringLiteral("/.rnp/secring.kbx");
         if (publicSaved) {
             QVERIFY(QFile::remove(secring));
-            QVERIFY(QDir().mkdir(secring));
+            QVERIFY(QDir().mkpath(secring + QStringLiteral("/occupied")));
         } else {
             struct rlimit low = limit.saved;
             low.rlim_cur = 256;
@@ -1676,7 +1677,7 @@ void tst_Rnp::generationNotSaved()
         kept = plugin.m_rnp.publicKeyring().key(id).fingerprints();
         kept.prepend(plugin.m_rnp.publicKeyring().keyids().join(QLatin1Char(',')));
         if (publicSaved)
-            QVERIFY(QDir().rmdir(secring));
+            QVERIFY(QDir(secring).removeRecursively());
     }
 
     QCOMPARE(result.code(), Crypto::Result::Failed);
