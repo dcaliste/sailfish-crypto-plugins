@@ -70,10 +70,16 @@ static bool unlock(rnp_ffi_t        ffi,
     // }
 
     Sailfish::Secrets::InteractionParameters::PromptText prompt;
+    QString id;
+    char *keyid = nullptr;
+    if (rnp_key_get_keyid(key, &keyid) == RNP_SUCCESS) {
+        id = QString::fromLatin1(keyid);
+        rnp_buffer_destroy(keyid);
+    }
     if (!strcmp(pgp_context, "sign"))
-        prompt.setInstruction(QStringLiteral("Unlock key %1 to sign").arg(fp.right(8)));
+        prompt.setInstruction(QStringLiteral("Unlock key %1 to sign").arg(id.right(8)));
     else if (!strcmp(pgp_context, "decrypt"))
-        prompt.setInstruction(QStringLiteral("Unlock key %1 to decrypt").arg(fp.right(8)));
+        prompt.setInstruction(QStringLiteral("Unlock key %1 to decrypt").arg(id.right(8)));
 
     Sailfish::Secrets::InteractionParameters uiParams;
     uiParams.setPromptText(prompt);
@@ -220,7 +226,7 @@ static rnp_result_t generate(rnp_op_generate_t op, uint32_t bits, qint64 expirat
                              rnp_key_handle_t *key)
 {
     rnp_result_t res;
-    if ((res = rnp_op_generate_set_bits(op, bits))
+    if ((bits && (res = rnp_op_generate_set_bits(op, bits)))
         || (expiration >= 0
             && (res = rnp_op_generate_set_expiration(op, uint32_t(expiration))))
         || (!userId.isEmpty()
@@ -250,9 +256,11 @@ QString Rnp::generateKey(const QString &userId, uint32_t bits, qint64 expiration
     // As rnp_generate_key_ex(), the primary key is protected once its
     // subkey exists: adding the subkey would otherwise unlock it
     // through unlock(). Protecting leaves a key unlocked.
-    if (rnp_op_generate_create(&op, m_ffi, RNP_ALGNAME_RSA)
+    if (rnp_op_generate_create(&op, m_ffi, bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_ED25519)
+        || (!bits && rnp_op_generate_set_v6_key(op))
         || generate(op, bits, expiration, userId.toUtf8(), nullptr, &primary)
-        || rnp_op_generate_subkey_create(&op, m_ffi, primary, RNP_ALGNAME_RSA)
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary,
+                                         bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_X25519)
         || generate(op, bits, expiration, QByteArray(),
                     passphrase.isEmpty() ? nullptr : passphrase.constData(), &sub)
         || (!passphrase.isEmpty()
@@ -298,7 +306,8 @@ QString Rnp::generateSubkey(const Rnp::Key &primary, uint32_t bits, qint64 expir
     // also when that is empty.
     const bool protect = primary.isProtected();
     if ((protect && rnp_key_unlock(primary, passphrase.constData()))
-        || rnp_op_generate_subkey_create(&op, m_ffi, primary, RNP_ALGNAME_RSA)
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary,
+                                         bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_X25519)
         || generate(op, bits, expiration, QByteArray(),
                     protect ? passphrase.constData() : nullptr, &sub)
         || (protect && rnp_key_lock(sub))) {
@@ -829,11 +838,11 @@ Sailfish::Crypto::Key Rnp::Key::toCryptoKey(const QString &pluginName) const
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmRsa);
         else if (!strcmp(algo, "DSA"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmDsa);
-        else if (!strcmp(algo, "EDDSA"))
+        else if (!strcmp(algo, "EDDSA") || !strcmp(algo, "ED25519"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEdDsa);
         else if (!strcmp(algo, "ECDSA"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEcDsa);
-        else if (!strcmp(algo, "ECDH"))
+        else if (!strcmp(algo, "ECDH") || !strcmp(algo, "X25519"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEcDh);
         else
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmUnknown);

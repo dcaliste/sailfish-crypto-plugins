@@ -145,9 +145,11 @@ QByteArray tst_RnpPlugin::exportedKey(bool ed25519, QString *id, QStringList *fi
     uint8_t *buf = nullptr;
     size_t len = 0;
     char *value = nullptr;
+    // librnp does not encrypt to RSA keys by default.
     const rnp_result_t res = ed25519
         ? rnp_generate_key_25519(ffi, "Ed25519 <ed25519@example.invalid>", nullptr, &primary)
-        : rnp_generate_key_rsa(ffi, 2048, 2048, "RSA <rsa@example.invalid>", nullptr, &primary);
+        : rnp_generate_key_ex(ffi, RNP_ALGNAME_RSA, RNP_ALGNAME_X25519, 2048, 0, nullptr, nullptr,
+                              "RSA <rsa@example.invalid>", nullptr, &primary);
     if (res == RNP_SUCCESS
         && rnp_key_get_subkey_at(primary, 0, &sub) == RNP_SUCCESS
         && rnp_output_to_memory(&out, 0) == RNP_SUCCESS
@@ -376,8 +378,8 @@ void tst_RnpPlugin::generateUseRemove()
 
     {
         Crypto::CryptoManager cm;
-        Crypto::RsaKeyPairGenerationParameters kpg;
-        kpg.setModulusLength(3072);
+        Crypto::KeyPairGenerationParameters kpg;
+        kpg.setKeyPairType(Crypto::KeyPairGenerationParameters::KeyPairCustom);
         kpg.setCustomParameters({{"name", "Generated"}, {"email", "generated@example.invalid"},
                                  {"emptyPassphrase", true}});
         Crypto::Key keyTemplate;
@@ -430,8 +432,10 @@ void tst_RnpPlugin::generateUseRemove()
         QCOMPARE(vr.result().code(), Crypto::Result::Succeeded);
         QCOMPARE(vr.verificationStatus(), Crypto::CryptoManager::VerificationSucceeded);
 
-        Crypto::RsaKeyPairGenerationParameters kpg;
-        kpg.setModulusLength(3072);
+        Crypto::KeyPairGenerationParameters kpg;
+        kpg.setKeyPairType(Crypto::KeyPairGenerationParameters::KeyPairCustom);
+        // KeyPairCustom is not valid without custom parameters.
+        kpg.setCustomParameters({{"expire", "2y"}});
         Crypto::Key keyTemplate;
         keyTemplate.setIdentifier(Crypto::Key::Identifier(QStringLiteral("generated subkey"),
                                                           id, RNP_PLUGIN));

@@ -115,13 +115,14 @@ static qulonglong expirationSeconds(const QString &value, bool *ok)
     }
 }
 
-// Keys follow librnp's defaults: RSA, 3072 bits unless a larger size
-// is asked for, expiring after two years.
+// KeyPairCustom gives Ed25519 and X25519 keys (*bits is 0): librnp does
+// not encrypt to RSA keys by default. Without "expire", keys expire after
+// librnp's default of two years.
 static Result generationParameters(const KeyPairGenerationParameters &kpgParams,
                                    uint32_t *bits, qint64 *expiration)
 {
     if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairCustom) {
-        *bits = 3072;
+        *bits = 0;
     } else if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairRsa) {
         RsaKeyPairGenerationParameters rkpgp(kpgParams);
         if (rkpgp.modulusLength() < 3072 || rkpgp.modulusLength() > 4096
@@ -267,7 +268,7 @@ Result RnpFfi::generateAndStoreKey(const Key &keyTemplate,
         }
         if (primary.isProtected()) {
             check = askPassphrase(QStringLiteral("Unlock key %1 to add a subkey")
-                                  .arg(primary.fingerprint().right(8)), QString(), &passphrase);
+                                  .arg(primary.keyid().right(8)), QString(), &passphrase);
             if (check.code() != Result::Succeeded) {
                 return check;
             }

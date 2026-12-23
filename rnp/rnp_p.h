@@ -100,6 +100,9 @@ class Q_DECL_EXPORT Rnp
 
     QStringList importKeys(const QByteArray &data);
     // Return the fingerprint of the new key, or nothing on failure.
+    // bits is the RSA key size, or 0 for Ed25519 and X25519. A new RSA key
+    // is of version 4, a new Ed25519 key of version 6; a subkey has the
+    // version of its primary key.
     // A negative expiration keeps librnp's default. An empty passphrase
     // leaves the key unprotected.
     QString generateKey(const QString &userId, uint32_t bits, qint64 expiration,

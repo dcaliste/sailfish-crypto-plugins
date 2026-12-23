@@ -50,6 +50,17 @@ public:
     Rnp m_rnp;
 };
 
+static QByteArray algorithm(rnp_key_handle_t key)
+{
+    QByteArray name;
+    char *alg = nullptr;
+    if (rnp_key_get_alg(key, &alg) == RNP_SUCCESS) {
+        name = alg;
+        rnp_buffer_destroy(alg);
+    }
+    return name;
+}
+
 static QString fingerprint(rnp_key_handle_t key)
 {
     QString fp;
@@ -70,6 +81,35 @@ static QString keyid(rnp_key_handle_t key)
         rnp_buffer_destroy(value);
     }
     return id;
+}
+
+static uint32_t version(rnp_key_handle_t key)
+{
+    uint32_t value = 0;
+    rnp_key_get_version(key, &value);
+    return value;
+}
+
+// A new Ed25519 key with an X25519 subkey, of version 4 or 6.
+static rnp_key_handle_t newKey(rnp_ffi_t ffi, const char *userId, bool v6)
+{
+    rnp_key_handle_t primary = nullptr;
+    rnp_op_generate_t op = nullptr;
+    rnp_op_generate_t subOp = nullptr;
+    const bool ok = rnp_op_generate_create(&op, ffi, RNP_ALGNAME_ED25519) == RNP_SUCCESS
+        && (!v6 || rnp_op_generate_set_v6_key(op) == RNP_SUCCESS)
+        && rnp_op_generate_set_userid(op, userId) == RNP_SUCCESS
+        && rnp_op_generate_execute(op) == RNP_SUCCESS
+        && rnp_op_generate_get_key(op, &primary) == RNP_SUCCESS
+        && rnp_op_generate_subkey_create(&subOp, ffi, primary, RNP_ALGNAME_X25519) == RNP_SUCCESS
+        && rnp_op_generate_execute(subOp) == RNP_SUCCESS;
+    rnp_op_generate_destroy(subOp);
+    rnp_op_generate_destroy(op);
+    if (!ok) {
+        rnp_key_handle_destroy(primary);
+        primary = nullptr;
+    }
+    return primary;
 }
 
 class tst_Rnp : public QObject
@@ -119,20 +159,23 @@ private slots:
     void expirationDate();
     void generationRefused_data();
     void generationRefused();
+    void generateSubkey_data();
     void generateSubkey();
     void subkeyRefused_data();
     void subkeyRefused();
     void subkeyOfProtectedKey_data();
     void subkeyOfProtectedKey();
+    void versionsSideBySide();
     void generationNotSaved_data();
     void generationNotSaved();
     void notStoredRefused_data();
     void notStoredRefused();
 
 private:
-    QByteArray exportedKey(uint flags, QString *id, QStringList *fingerprints);
+    QByteArray exportedKey(uint flags, QString *id, QStringList *fingerprints, bool v6 = false);
     bool saveKeyring(rnp_ffi_t ffi, const QString &fileName, const char *format, uint32_t flags);
-    bool generateKey(QString *id, QStringList *fingerprints, const char *passphrase = nullptr);
+    bool generateKey(QString *id, QStringList *fingerprints, const char *passphrase = nullptr,
+                     bool v6 = false);
     QStringList savedFingerprints(const QString &fileName, uint32_t flags);
 
     QScopedPointer<QTemporaryDir> m_home;
@@ -164,16 +207,21 @@ bool tst_Rnp::saveKeyring(rnp_ffi_t ffi, const QString &fileName, const char *fo
     return res == RNP_SUCCESS;
 }
 
-// Writes keyrings with a new key to ~/.rnp, protected if a passphrase is given.
-bool tst_Rnp::generateKey(QString *id, QStringList *fingerprints, const char *passphrase)
+// Writes keyrings with a new key to ~/.rnp: RSA, or Ed25519 of version 6.
+// It is protected if a passphrase is given.
+bool tst_Rnp::generateKey(QString *id, QStringList *fingerprints, const char *passphrase,
+                          bool v6)
 {
     rnp_ffi_t ffi = nullptr;
     if (rnp_ffi_create(&ffi, RNP_KEYSTORE_KBX, RNP_KEYSTORE_KBX) != RNP_SUCCESS)
         return false;
     rnp_key_handle_t primary = nullptr;
     rnp_key_handle_t sub = nullptr;
-    bool ok = rnp_generate_key_rsa(ffi, 2048, 2048, "Test <test@example.invalid>",
-                                   nullptr, &primary) == RNP_SUCCESS
+    if (v6)
+        primary = newKey(ffi, "Test <test@example.invalid>", true);
+    else
+        rnp_generate_key_rsa(ffi, 2048, 2048, "Test <test@example.invalid>", nullptr, &primary);
+    bool ok = primary
         && rnp_key_get_subkey_at(primary, 0, &sub) == RNP_SUCCESS
         && (!passphrase
             || (rnp_key_protect(primary, passphrase, nullptr, nullptr, nullptr, 0) == RNP_SUCCESS
@@ -193,19 +241,18 @@ bool tst_Rnp::generateKey(QString *id, QStringList *fingerprints, const char *pa
 }
 
 // A new key, exported from a keyring of its own.
-QByteArray tst_Rnp::exportedKey(uint flags, QString *id, QStringList *fingerprints)
+QByteArray tst_Rnp::exportedKey(uint flags, QString *id, QStringList *fingerprints, bool v6)
 {
     QByteArray data;
     rnp_ffi_t ffi = nullptr;
     if (rnp_ffi_create(&ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG) != RNP_SUCCESS)
         return data;
-    rnp_key_handle_t primary = nullptr;
+    rnp_key_handle_t primary = newKey(ffi, "Imported <imported@example.invalid>", v6);
     rnp_key_handle_t sub = nullptr;
     rnp_output_t out = nullptr;
     uint8_t *buf = nullptr;
     size_t len = 0;
-    if (rnp_generate_key_rsa(ffi, 2048, 2048, "Imported <imported@example.invalid>",
-                             nullptr, &primary) == RNP_SUCCESS
+    if (primary
         && rnp_key_get_subkey_at(primary, 0, &sub) == RNP_SUCCESS
         && rnp_output_to_memory(&out, 0) == RNP_SUCCESS
         && rnp_key_export(primary, out, flags | RNP_KEY_EXPORT_SUBKEYS) == RNP_SUCCESS
@@ -423,6 +470,11 @@ void tst_Rnp::decryptSigned()
              rnp_result_t(RNP_SUCCESS));
     rnp_output_t out = nullptr;
     QCOMPARE(rnp_output_to_memory(&out, 0), rnp_result_t(RNP_SUCCESS));
+    // Existing RSA keys must still decrypt; librnp does not encrypt to
+    // them by default.
+    QCOMPARE(rnp_add_security_rule(ffi, RNP_FEATURE_PK_ALG, RNP_ALGNAME_RSA,
+                                   RNP_SECURITY_OVERRIDE, 0, RNP_SECURITY_DEFAULT),
+             rnp_result_t(RNP_SUCCESS));
     rnp_op_encrypt_t op = nullptr;
     QCOMPARE(rnp_op_encrypt_create(&op, ffi, in, out), rnp_result_t(RNP_SUCCESS));
     QCOMPARE(rnp_op_encrypt_add_recipient(op, recipient), rnp_result_t(RNP_SUCCESS));
@@ -917,11 +969,14 @@ void tst_Rnp::importAndStoreKey_data()
     QTest::addColumn<uint>("flags");
     QTest::addColumn<int>("imports");
     QTest::addColumn<bool>("fromFile");
+    QTest::addColumn<bool>("v6");
 
-    QTest::newRow("public key") << uint(RNP_KEY_EXPORT_PUBLIC) << 1 << false;
-    QTest::newRow("secret key") << uint(RNP_KEY_EXPORT_SECRET) << 1 << false;
-    QTest::newRow("same key twice") << uint(RNP_KEY_EXPORT_SECRET) << 2 << false;
-    QTest::newRow("secret key from file") << uint(RNP_KEY_EXPORT_SECRET) << 1 << true;
+    QTest::newRow("public key") << uint(RNP_KEY_EXPORT_PUBLIC) << 1 << false << false;
+    QTest::newRow("secret key") << uint(RNP_KEY_EXPORT_SECRET) << 1 << false << false;
+    QTest::newRow("same key twice") << uint(RNP_KEY_EXPORT_SECRET) << 2 << false << false;
+    QTest::newRow("secret key from file") << uint(RNP_KEY_EXPORT_SECRET) << 1 << true << false;
+    QTest::newRow("version 6 public key") << uint(RNP_KEY_EXPORT_PUBLIC) << 1 << false << true;
+    QTest::newRow("version 6 secret key") << uint(RNP_KEY_EXPORT_SECRET) << 1 << false << true;
 }
 
 // The keyring files hold the stored and the imported key while the
@@ -931,13 +986,14 @@ void tst_Rnp::importAndStoreKey()
     QFETCH(uint, flags);
     QFETCH(int, imports);
     QFETCH(bool, fromFile);
+    QFETCH(bool, v6);
 
     QString id;
     QStringList stored;
     QVERIFY(generateKey(&id, &stored));
     QString importedId;
     QStringList imported;
-    QByteArray data = exportedKey(flags, &importedId, &imported);
+    QByteArray data = exportedKey(flags, &importedId, &imported, v6);
     QVERIFY(!data.isEmpty());
     if (fromFile) {
         QFile file(m_home->path() + QStringLiteral("/key.asc"));
@@ -1148,10 +1204,14 @@ void tst_Rnp::keyAlgorithm_data()
                          << QByteArray() << QByteArray()
                          << int(Crypto::CryptoManager::AlgorithmRsa)
                          << int(Crypto::CryptoManager::AlgorithmRsa);
-    QTest::newRow("Ed25519") << QByteArray("EDDSA") << QByteArray("ECDH")
-                             << QByteArray() << QByteArray("Curve25519")
+    QTest::newRow("Ed25519") << QByteArray("ED25519") << QByteArray("X25519")
+                             << QByteArray() << QByteArray()
                              << int(Crypto::CryptoManager::AlgorithmEdDsa)
                              << int(Crypto::CryptoManager::AlgorithmEcDh);
+    QTest::newRow("legacy Ed25519") << QByteArray("EDDSA") << QByteArray("ECDH")
+                                    << QByteArray() << QByteArray("Curve25519")
+                                    << int(Crypto::CryptoManager::AlgorithmEdDsa)
+                                    << int(Crypto::CryptoManager::AlgorithmEcDh);
     QTest::newRow("NIST P-256") << QByteArray("ECDSA") << QByteArray("ECDH")
                                 << QByteArray("NIST P-256") << QByteArray("NIST P-256")
                                 << int(Crypto::CryptoManager::AlgorithmEcDsa)
@@ -1209,6 +1269,14 @@ static Crypto::KeyPairGenerationParameters rsaParameters(int bits, const QVarian
     return rsa;
 }
 
+static Crypto::KeyPairGenerationParameters customParameters(const QVariantMap &params)
+{
+    Crypto::KeyPairGenerationParameters custom;
+    custom.setKeyPairType(Crypto::KeyPairGenerationParameters::KeyPairCustom);
+    custom.setCustomParameters(params);
+    return custom;
+}
+
 static Crypto::Key importTemplate()
 {
     Crypto::Key keyTemplate;
@@ -1220,7 +1288,6 @@ static Crypto::Key importTemplate()
 
 void tst_Rnp::generateAndStoreKey_data()
 {
-    QTest::addColumn<bool>("custom");
     QTest::addColumn<QVariantMap>("params");
     QTest::addColumn<QByteArray>("passphrase");
     QTest::addColumn<uint>("expiration");
@@ -1229,18 +1296,17 @@ void tst_Rnp::generateAndStoreKey_data()
     const QVariantMap user{{"name", "Test"}, {"email", "test@example.invalid"}};
     QVariantMap params = user;
     params.insert("passphrase", "synthetic-generate");
-    QTest::newRow("protected") << false << params << QByteArray("synthetic-generate")
-                               << uint(2 * 365 * 24 * 60 * 60) << 3072u;
+    QTest::newRow("protected") << params << QByteArray("synthetic-generate")
+                               << uint(2 * 365 * 24 * 60 * 60) << 0u;
     params = user;
     params.insert("emptyPassphrase", true);
     params.insert("expire", "3600");
-    QTest::newRow("unprotected") << false << params << QByteArray() << uint(3600) << 3072u;
-    QTest::newRow("RSA 4096") << false << params << QByteArray() << uint(3600) << 4096u;
+    QTest::newRow("unprotected") << params << QByteArray() << uint(3600) << 0u;
+    QTest::newRow("RSA 4096") << params << QByteArray() << uint(3600) << 4096u;
     params = user;
     params.insert("passphrase", "");
     params.insert("expire", "0");
-    QTest::newRow("custom, empty passphrase") << true << params << QByteArray() << uint(0)
-                                              << 3072u;
+    QTest::newRow("empty passphrase") << params << QByteArray() << uint(0) << 0u;
     // As rnpkeys --expiration.
     const QList<QPair<QString, uint>> notations{
         {"2y", 2u * 365 * 24 * 60 * 60}, {"6M", 6u * 31 * 24 * 60 * 60},
@@ -1251,7 +1317,7 @@ void tst_Rnp::generateAndStoreKey_data()
         params.insert("emptyPassphrase", true);
         params.insert("expire", notation.first);
         QTest::newRow(qPrintable(QStringLiteral("expire %1").arg(notation.first)))
-            << false << params << QByteArray() << notation.second << 3072u;
+            << params << QByteArray() << notation.second << 0u;
     }
     // The latest expiry within 32-bit timestamps, an hour before the end.
     const uint latest = std::numeric_limits<uint32_t>::max()
@@ -1259,7 +1325,7 @@ void tst_Rnp::generateAndStoreKey_data()
     params = user;
     params.insert("emptyPassphrase", true);
     params.insert("expire", QString::number(latest));
-    QTest::newRow("expire before 2106") << false << params << QByteArray() << latest << 3072u;
+    QTest::newRow("expire before 2106") << params << QByteArray() << latest << 0u;
 }
 
 void tst_Rnp::expirationDate_data()
@@ -1301,23 +1367,18 @@ void tst_Rnp::expirationDate()
     QVERIFY(qint64(created) + expires <= at + (after - before));
 }
 
-// A new key follows librnp's defaults: an RSA 3072 primary key to sign
-// and certify, a subkey to encrypt. A protected key is locked.
+// A new key has a primary key to sign and certify and a subkey to
+// encrypt: Ed25519 and X25519 of version 6, or RSA of version 4 when
+// asked for. A protected key is locked.
 void tst_Rnp::generateAndStoreKey()
 {
-    QFETCH(bool, custom);
     QFETCH(QVariantMap, params);
     QFETCH(QByteArray, passphrase);
     QFETCH(uint, expiration);
     QFETCH(uint, bits);
 
-    Crypto::KeyPairGenerationParameters kpg;
-    if (custom) {
-        kpg.setKeyPairType(Crypto::KeyPairGenerationParameters::KeyPairCustom);
-        kpg.setCustomParameters(params);
-    } else {
-        kpg = rsaParameters(bits, params);
-    }
+    const Crypto::KeyPairGenerationParameters kpg
+        = bits ? rsaParameters(bits, params) : customParameters(params);
 
     logMessages.clear();
     QLoggingCategory::setFilterRules(QStringLiteral("org.sailfish.crypto.rnp.debug=true"));
@@ -1349,10 +1410,15 @@ void tst_Rnp::generateAndStoreKey()
     QVERIFY(allowed);
     QCOMPARE(rnp_key_allows_usage(sub, "sign", &allowed), rnp_result_t(RNP_SUCCESS));
     QVERIFY(!allowed);
+    QCOMPARE(algorithm(primary), QByteArray(bits ? "RSA" : "ED25519"));
+    QCOMPARE(algorithm(sub), QByteArray(bits ? "RSA" : "X25519"));
     for (rnp_key_handle_t handle : {rnp_key_handle_t(primary), rnp_key_handle_t(sub)}) {
-        uint32_t keyBits = 0;
-        QCOMPARE(rnp_key_get_bits(handle, &keyBits), rnp_result_t(RNP_SUCCESS));
-        QCOMPARE(keyBits, uint32_t(bits));
+        if (bits) {
+            uint32_t keyBits = 0;
+            QCOMPARE(rnp_key_get_bits(handle, &keyBits), rnp_result_t(RNP_SUCCESS));
+            QCOMPARE(keyBits, bits);
+        }
+        QCOMPARE(version(handle), bits ? 4u : 6u);
         uint32_t expires = 1;
         QCOMPARE(rnp_key_get_expiration(handle, &expires), rnp_result_t(RNP_SUCCESS));
         QCOMPARE(expires, uint32_t(expiration));
@@ -1375,11 +1441,15 @@ void tst_Rnp::generateAndStoreKey()
         const QList<Rnp::Signature> signatures = plugin.m_rnp.verify(data, signature);
         QCOMPARE(signatures.size(), 1);
         QCOMPARE(int(signatures.at(0).status), int(Rnp::Signature::VALID));
-        // The primary key signs, its subkey encrypts.
-        Rnp::Key recipients[2];
-        recipients[0] = plugin.m_rnp.publicKeyring().fromFingerprint(fingerprints.at(1));
-        Rnp::Key none[1];
-        QCOMPARE(plugin.m_rnp.decrypt(plugin.m_rnp.encrypt(data, recipients, none, false)), data);
+        // The primary key signs, its subkey encrypts; librnp does not
+        // encrypt to RSA by default.
+        if (!bits) {
+            Rnp::Key recipients[2];
+            recipients[0] = plugin.m_rnp.publicKeyring().fromFingerprint(fingerprints.at(1));
+            Rnp::Key none[1];
+            QCOMPARE(plugin.m_rnp.decrypt(plugin.m_rnp.encrypt(data, recipients, none, false)),
+                     data);
+        }
     }
 
     // The saved secret keys are protected with the passphrase.
@@ -1470,18 +1540,35 @@ void tst_Rnp::generationRefused()
     QVERIFY(!QFile::exists(m_home->path() + QStringLiteral("/.rnp/secring.kbx")));
 }
 
-// A subkey of an unprotected key is unprotected and encrypts.
+void tst_Rnp::generateSubkey_data()
+{
+    QTest::addColumn<uint>("bits");
+    QTest::addColumn<bool>("v6");
+
+    QTest::newRow("X25519 for an RSA key") << 0u << false;
+    QTest::newRow("RSA for an RSA key") << 3072u << false;
+    QTest::newRow("X25519 for a version 6 key") << 0u << true;
+    QTest::newRow("RSA for a version 6 key") << 3072u << true;
+}
+
+// A subkey of an unprotected key is unprotected, can encrypt and has the
+// version of that key.
 void tst_Rnp::generateSubkey()
 {
+    QFETCH(uint, bits);
+    QFETCH(bool, v6);
+
     QString id;
     QStringList fingerprints;
-    QVERIFY(generateKey(&id, &fingerprints));
+    QVERIFY(generateKey(&id, &fingerprints, nullptr, v6));
 
     Plugin plugin;
     Crypto::Key keyTemplate;
     keyTemplate.setIdentifier(Crypto::Key::Identifier(QStringLiteral("new"), id, QString()));
     Crypto::Key key;
-    QCOMPARE(plugin.generateAndStoreKey(keyTemplate, rsaParameters(3072, QVariantMap()),
+    QCOMPARE(plugin.generateAndStoreKey(keyTemplate,
+                                        bits ? rsaParameters(bits, QVariantMap())
+                                             : customParameters(QVariantMap()),
                                         Crypto::KeyDerivationParameters(),
                                         QVariantMap(), &key).code(),
              Crypto::Result::Succeeded);
@@ -1494,15 +1581,31 @@ void tst_Rnp::generateSubkey()
     QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
              fingerprints);
 
-    Rnp::Key sub = plugin.m_rnp.publicKeyring().fromFingerprint(key.name());
+    Plugin saved;
+    QVERIFY(saved.m_rnp.secretKeyring().isValid());
+    Rnp::Key sub = saved.m_rnp.publicKeyring().fromFingerprint(key.name());
     QVERIFY(sub.hasSecret());
     QVERIFY(!sub.isProtected());
     bool allowed = false;
     QCOMPARE(rnp_key_allows_usage(sub, "encrypt", &allowed), rnp_result_t(RNP_SUCCESS));
     QVERIFY(allowed);
-    uint32_t bits = 0;
-    QCOMPARE(rnp_key_get_bits(sub, &bits), rnp_result_t(RNP_SUCCESS));
-    QCOMPARE(bits, uint32_t(3072));
+    QCOMPARE(algorithm(sub), QByteArray(bits ? "RSA" : "X25519"));
+    QCOMPARE(version(sub), v6 ? 6u : 4u);
+    if (bits) {
+        uint32_t keyBits = 0;
+        QCOMPARE(rnp_key_get_bits(sub, &keyBits), rnp_result_t(RNP_SUCCESS));
+        QCOMPARE(keyBits, bits);
+    } else {
+        // Also for the primary key: librnp passes over an RSA subkey.
+        const QByteArray data("subkey");
+        for (const QString &fp : {key.name(), fingerprints.at(0)}) {
+            Rnp::Key recipients[2];
+            recipients[0] = saved.m_rnp.publicKeyring().fromFingerprint(fp);
+            Rnp::Key none[1];
+            QCOMPARE(saved.m_rnp.decrypt(saved.m_rnp.encrypt(data, recipients, none, false)),
+                     data);
+        }
+    }
 }
 
 void tst_Rnp::subkeyRefused_data()
@@ -1545,12 +1648,15 @@ void tst_Rnp::subkeyOfProtectedKey_data()
     QTest::addColumn<QByteArray>("protection");
     QTest::addColumn<QByteArray>("passphrase");
     QTest::addColumn<bool>("made");
+    QTest::addColumn<bool>("v6");
 
     QTest::newRow("right passphrase") << QByteArray("synthetic-primary")
-                                      << QByteArray("synthetic-primary") << true;
+                                      << QByteArray("synthetic-primary") << true << false;
     QTest::newRow("wrong passphrase") << QByteArray("synthetic-primary")
-                                      << QByteArray("synthetic-wrong") << false;
-    QTest::newRow("empty passphrase") << QByteArray("") << QByteArray("") << true;
+                                      << QByteArray("synthetic-wrong") << false << false;
+    QTest::newRow("empty passphrase") << QByteArray("") << QByteArray("") << true << false;
+    QTest::newRow("version 6") << QByteArray("synthetic-primary")
+                               << QByteArray("synthetic-primary") << true << true;
 }
 
 // A subkey of a protected key is protected with its passphrase and
@@ -1561,16 +1667,17 @@ void tst_Rnp::subkeyOfProtectedKey()
     QFETCH(QByteArray, protection);
     QFETCH(QByteArray, passphrase);
     QFETCH(bool, made);
+    QFETCH(bool, v6);
 
     QString id;
     QStringList fingerprints;
-    QVERIFY(generateKey(&id, &fingerprints, protection.constData()));
+    QVERIFY(generateKey(&id, &fingerprints, protection.constData(), v6));
 
     Plugin plugin;
     QVERIFY(plugin.m_rnp.secretKeyring().isValid());
     Rnp::Key primary = plugin.m_rnp.publicKeyring().key(id);
     QVERIFY(primary.isProtected());
-    const QString fp = plugin.m_rnp.generateSubkey(primary, 3072, -1, passphrase);
+    const QString fp = plugin.m_rnp.generateSubkey(primary, 0, -1, passphrase);
     bool locked = false;
     QCOMPARE(rnp_key_is_locked(primary, &locked), rnp_result_t(RNP_SUCCESS));
     QVERIFY(locked);
@@ -1613,6 +1720,50 @@ void tst_Rnp::subkeyOfProtectedKey()
     QVERIFY(loaded);
     QVERIFY(prot);
     QVERIFY(unlocked);
+}
+
+// A key of version 4 and one of version 6 in the same keyring files are
+// both used.
+void tst_Rnp::versionsSideBySide()
+{
+    QString id;
+    QStringList fingerprints;
+    const QByteArray v4 = exportedKey(RNP_KEY_EXPORT_SECRET, &id, &fingerprints);
+    QVERIFY(!v4.isEmpty());
+    QStringList primaries;
+    {
+        Plugin plugin;
+        Crypto::Key key;
+        QCOMPARE(plugin.importAndStoreKey(v4, Crypto::Key(), QByteArray(), QVariantMap(),
+                                          &key).code(),
+                 Crypto::Result::Succeeded);
+        primaries << key.name();
+        QCOMPARE(plugin.generateAndStoreKey(importTemplate(),
+                                            customParameters({{"name", "Test"},
+                                                              {"email", "test@example.invalid"},
+                                                              {"emptyPassphrase", true}}),
+                                            Crypto::KeyDerivationParameters(),
+                                            QVariantMap(), &key).code(),
+                 Crypto::Result::Succeeded);
+        primaries << key.name();
+    }
+
+    Plugin plugin;
+    QVERIFY(plugin.m_rnp.secretKeyring().isValid());
+    QCOMPARE(version(plugin.m_rnp.publicKeyring().fromFingerprint(primaries.at(0))), 4u);
+    QCOMPARE(version(plugin.m_rnp.publicKeyring().fromFingerprint(primaries.at(1))), 6u);
+    const QByteArray data("side by side");
+    for (const QString &fp : primaries) {
+        Rnp::Key keys[2];
+        keys[0] = plugin.m_rnp.publicKeyring().fromFingerprint(fp);
+        const QList<Rnp::Signature> signatures
+            = plugin.m_rnp.verify(data, plugin.m_rnp.sign(data, keys, false));
+        QCOMPARE(signatures.size(), 1);
+        QCOMPARE(int(signatures.at(0).status), int(Rnp::Signature::VALID));
+        QCOMPARE(signatures.at(0).fingerprint, fp);
+        Rnp::Key none[1];
+        QCOMPARE(plugin.m_rnp.decrypt(plugin.m_rnp.encrypt(data, keys, none, false)), data);
+    }
 }
 
 void tst_Rnp::generationNotSaved_data()
@@ -1669,9 +1820,9 @@ void tst_Rnp::generationNotSaved()
         }
         Crypto::Key key;
         result = plugin.generateAndStoreKey(keyTemplate,
-                                            rsaParameters(3072, {{"name", "Test"},
-                                                                 {"email", "test@example.invalid"},
-                                                                 {"emptyPassphrase", true}}),
+                                            customParameters({{"name", "Test"},
+                                                              {"email", "test@example.invalid"},
+                                                              {"emptyPassphrase", true}}),
                                             Crypto::KeyDerivationParameters(),
                                             QVariantMap(), &key);
         kept = plugin.m_rnp.publicKeyring().key(id).fingerprints();
