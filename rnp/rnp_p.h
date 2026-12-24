@@ -71,6 +71,8 @@ class Q_DECL_EXPORT Rnp
         Key fromFingerprint(const QString &fp);
         bool remove(Key &key);
         bool save();
+        // The destructor will not save the keyring.
+        void discardChanges();
     private:
         bool m_valid = false;
         bool m_modified = false;
@@ -96,6 +98,9 @@ class Q_DECL_EXPORT Rnp
 
     Keyring& publicKeyring() const;
     Keyring& secretKeyring() const;
+    // Saves both keyrings, first one first; the second is not saved if that
+    // fails. After a failure they are read from their files again.
+    bool saveKeyrings(Keyring::Level first);
 
     QStringList importKeys(const QByteArray &data);
 

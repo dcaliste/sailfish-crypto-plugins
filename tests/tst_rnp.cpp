@@ -99,6 +99,8 @@ private slots:
     void importNotSaved();
     void removalSaved_data();
     void removalSaved();
+    void removalNotSaved_data();
+    void removalNotSaved();
     void storedKey_data();
     void storedKey();
     void importAndStoreKey_data();
@@ -738,6 +740,50 @@ void tst_Rnp::removalSaved()
     QStringList remaining = fingerprints.mid(2);
     if (subkey)
         remaining.prepend(fingerprints.at(0));
+    QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS),
+             remaining);
+    QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
+             remaining);
+}
+
+void tst_Rnp::removalNotSaved_data()
+{
+    QTest::addColumn<bool>("subkey");
+    QTest::addColumn<QString>("file");
+
+    QTest::newRow("key, public keyring") << false << QStringLiteral("pubring.kbx");
+    QTest::newRow("key, secret keyring") << false << QStringLiteral("secring.kbx");
+    QTest::newRow("subkey, public keyring") << true << QStringLiteral("pubring.kbx");
+    QTest::newRow("subkey, secret keyring") << true << QStringLiteral("secring.kbx");
+}
+
+// A removal fails because one keyring file cannot be replaced: a directory
+// that is not empty has its name. The key is still listed and can be
+// removed later.
+void tst_Rnp::removalNotSaved()
+{
+    QFETCH(bool, subkey);
+    QFETCH(QString, file);
+
+    QString id;
+    QStringList fingerprints;
+    QVERIFY(generateKey(&id, &fingerprints));
+    const QString removed = fingerprints.at(subkey ? 1 : 0);
+
+    Plugin plugin;
+    QVERIFY(plugin.m_rnp.publicKeyring().isValid());
+    QVERIFY(plugin.m_rnp.secretKeyring().isValid());
+    QDir home(m_home->path() + QStringLiteral("/.rnp"));
+    QVERIFY(home.rename(file, QStringLiteral("saved")));
+    QVERIFY(home.mkpath(file + QStringLiteral("/directory")));
+    QCOMPARE(plugin.removeSecret(id, removed).errorCode(), Secrets::Result::DatabaseError);
+    QVERIFY(home.rmdir(file + QStringLiteral("/directory")));
+    QVERIFY(home.rmdir(file));
+    QVERIFY(home.rename(QStringLiteral("saved"), file));
+
+    QCOMPARE(plugin.m_rnp.publicKeyring().key(id).fingerprints(), fingerprints);
+    QCOMPARE(plugin.removeSecret(id, removed).code(), Secrets::Result::Succeeded);
+    const QStringList remaining = subkey ? fingerprints.mid(0, 1) : QStringList();
     QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS),
              remaining);
     QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),

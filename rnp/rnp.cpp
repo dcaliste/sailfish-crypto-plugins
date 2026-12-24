@@ -155,6 +155,27 @@ Rnp::Keyring& Rnp::secretKeyring() const
     return *m_secretKeyring;
 }
 
+bool Rnp::saveKeyrings(Keyring::Level first)
+{
+    Keyring &pub = publicKeyring();
+    Keyring &sec = secretKeyring();
+    const bool saved = first == Keyring::PUBLIC
+        ? pub.save() && sec.save()
+        : sec.save() && pub.save();
+    if (saved)
+        return true;
+
+    // Unload the keys: the keyrings are read from their files again when
+    // they are used.
+    pub.discardChanges();
+    sec.discardChanges();
+    delete m_publicKeyring;
+    m_publicKeyring = nullptr;
+    delete m_secretKeyring;
+    m_secretKeyring = nullptr;
+    return false;
+}
+
 QStringList Rnp::importKeys(const QByteArray &data)
 {
     if (!m_publicKeyring)
@@ -191,16 +212,9 @@ QStringList Rnp::importKeys(const QByteArray &data)
         ret << key.toObject()["fingerprint"].toString();
     }
     // The daemon does not destroy its plugins, so the keyrings are saved now.
-    if (!ret.isEmpty() && (!m_publicKeyring->save() || !m_secretKeyring->save())) {
+    // If only the secret keyring cannot be saved, the public keys stay.
+    if (!ret.isEmpty() && !saveKeyrings(Keyring::PUBLIC))
         ret.clear();
-        // Unload the imported keys: the keyrings are read from their
-        // files again when they are used. If only the secret keyring
-        // could not be saved, the public keys stay.
-        delete m_publicKeyring;
-        m_publicKeyring = nullptr;
-        delete m_secretKeyring;
-        m_secretKeyring = nullptr;
-    }
  out:
     if (in)
         rnp_input_destroy(in);
@@ -894,6 +908,11 @@ Rnp::Key Rnp::Keyring::key(const Sailfish::Crypto::Key &key)
 Rnp::Key Rnp::Keyring::fromFingerprint(const QString &fp)
 {
     return Key(m_rnp, "fingerprint", fp);
+}
+
+void Rnp::Keyring::discardChanges()
+{
+    m_modified = false;
 }
 
 bool Rnp::Keyring::remove(Rnp::Key &key)
