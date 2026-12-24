@@ -11,6 +11,15 @@
 
 #include <qmaillog.h>
 
+#include <MDConfItem>
+
+// The same switch as for GnuPG.
+static bool storePassphrases()
+{
+    return MDConfItem(QStringLiteral("/desktop/sailfish/secrets/storeGnuPGPassphrases"))
+        .value(QVariant(true)).toBool();
+}
+
 static QByteArray canonicalizeStr(const char *str)
 {
     QByteArray out;
@@ -97,7 +106,7 @@ QMailCrypto::SignatureResult QMailCryptoRNP::sign(QMailMessagePartContainer *par
         return QMailCrypto::UnknownError;
     }
 
-    Rnp rnp(Rnp::RNP_NATIVE);
+    Rnp rnp(Rnp::RNP_NATIVE, storePassphrases());
 
     /* Fetch the secret keys. */
     Rnp::Key signers[keys.length() + 1];
@@ -187,7 +196,7 @@ QMailCrypto::DecryptionResult QMailCryptoRNP::decrypt(QMailMessagePartContainer 
     if (!body.contentAvailable())
         return QMailCrypto::DecryptionResult();
 
-    Rnp rnp(Rnp::RNP_NATIVE);
+    Rnp rnp(Rnp::RNP_NATIVE, storePassphrases());
     const QByteArray decData = rnp.decrypt(body.body().data(QMailMessageBody::Decoded));
     QMailCrypto::DecryptionResult result;
     result.engine = QStringLiteral("librnp.so");

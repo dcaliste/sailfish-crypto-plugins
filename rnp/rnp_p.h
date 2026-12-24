@@ -23,7 +23,9 @@ class Q_DECL_EXPORT Rnp
         GPG_COMPAT
     };
 
-    Rnp(Format format = RNP_NATIVE);
+    // With passphraseCache, passphrases of keys used to sign or decrypt
+    // are kept in Secrets.
+    Rnp(Format format = RNP_NATIVE, bool passphraseCache = false);
     ~Rnp();
 
     class Key
@@ -94,6 +96,10 @@ class Q_DECL_EXPORT Rnp
         QString keyid, fingerprint;
     };
 
+    bool passphraseCache() const;
+    // Whether passphrase unlocks the secret key, which stays locked.
+    static bool checkPassphrase(rnp_key_handle_t key, const QByteArray &passphrase);
+
     Keyring& publicKeyring() const;
     Keyring& secretKeyring() const;
 
@@ -107,6 +113,7 @@ class Q_DECL_EXPORT Rnp
 
  private:
     Format m_format;
+    bool m_passphraseCache;
     rnp_ffi_t m_ffi = nullptr;
     QString m_keyringPath;
     QString m_publicKeyPath;

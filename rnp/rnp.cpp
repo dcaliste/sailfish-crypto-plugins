@@ -23,8 +23,64 @@
 #include <Crypto/Plugins/extensionplugins.h>
 #include <Secrets/secretmanager.h>
 #include <Secrets/interactionrequest.h>
+#include <Secrets/storedsecretrequest.h>
+#include <Secrets/storesecretrequest.h>
+#include <Secrets/deletesecretrequest.h>
+#include <Secrets/createcollectionrequest.h>
 
 Q_LOGGING_CATEGORY(lcRnp, "org.sailfish.crypto.rnp", QtWarningMsg)
+
+// The Secrets collection keeping the passphrases of keys. Secrets
+// counts the email application as the platform, which owns it: once
+// unlocked, every privileged application can read it.
+static const QString PassphraseCollection = QStringLiteral("RNP");
+
+// Fingerprint of the primary key, so that a key and its subkeys
+// share one cached passphrase.
+static QString primaryFingerprint(rnp_key_handle_t key)
+{
+    QString fp;
+    char *fprint = nullptr;
+    if (rnp_key_get_primary_fprint(key, &fprint) != RNP_SUCCESS || !fprint)
+        rnp_key_get_fprint(key, &fprint);
+    if (fprint) {
+        fp = QString::fromLatin1(fprint);
+        rnp_buffer_destroy(fprint);
+    }
+    return fp;
+}
+
+static bool ensureCacheCollection(Sailfish::Secrets::SecretManager *manager,
+                                  const QString &collectionName)
+{
+    Sailfish::Secrets::CreateCollectionRequest request;
+    request.setManager(manager);
+    request.setCollectionName(collectionName);
+    request.setAccessControlMode(Sailfish::Secrets::SecretManager::OwnerOnlyMode);
+    request.setCollectionLockType(Sailfish::Secrets::CreateCollectionRequest::DeviceLock);
+    request.setDeviceLockUnlockSemantic(Sailfish::Secrets::SecretManager::DeviceLockKeepUnlocked);
+    request.setStoragePluginName(Sailfish::Secrets::SecretManager::DefaultEncryptedStoragePluginName);
+    request.setEncryptionPluginName(Sailfish::Secrets::SecretManager::DefaultEncryptedStoragePluginName);
+    request.startRequest();
+    request.waitForFinished();
+    if (request.result().code() == Sailfish::Secrets::Result::Failed
+        && request.result().errorCode() != Sailfish::Secrets::Result::CollectionAlreadyExistsError) {
+        qCWarning(lcRnp) << "cannot create the passphrase collection:" << request.result().errorMessage();
+        return false;
+    }
+    return true;
+}
+
+static bool copyPassphrase(QByteArray *passphrase, char buf[], size_t buf_len)
+{
+    const bool fits = size_t(passphrase->length()) < buf_len;
+    if (fits)
+        memcpy(buf, passphrase->constData(), passphrase->length() + 1);
+    else
+        qCWarning(lcRnp) << "passphrase too long";
+    passphrase->fill('\0');
+    return fits;
+}
 
 static bool unlock(rnp_ffi_t        ffi,
                    void *           app_ctx,
@@ -34,7 +90,7 @@ static bool unlock(rnp_ffi_t        ffi,
                    size_t           buf_len)
 {
     Q_UNUSED(ffi);
-    Q_UNUSED(app_ctx);
+    const Rnp *rnp = static_cast<const Rnp*>(app_ctx);
 
     QString fp;
     char *fprint = nullptr;
@@ -46,28 +102,53 @@ static bool unlock(rnp_ffi_t        ffi,
 
     Sailfish::Secrets::SecretManager secretManager;
 
-    // bool useCache = m_useCache->value(QVariant(true)).toBool();
-    // if (useCache && cacheId.isValid() && prompt.instruction().isEmpty()) {
-    //     Sailfish::Secrets::StoredSecretRequest request;
-    //     qCDebug(lcRnp) << "Starting cache request for" << cacheId.name();
-    //     request.setManager(&secretManager);
-    //     request.setUserInteractionMode(Sailfish::Secrets::SecretManager::SystemInteraction);
-    //     request.setIdentifier(cacheId);
-    //     request.startRequest();
-    //     request.waitForFinished();
-    //     qCDebug(lcRnp) << "-> return code" << request.result().code();
-    //     qCDebug(lcRnp) << request.result().errorMessage();
-    //     if (request.result().code() == Sailfish::Secrets::Result::Succeeded) {
-    //         qCDebug(lcRnp) << "found cached secret";
-    //         *passphrase = request.secret().data();
-    //         return request.result();
-    //     } else if (request.result().code() == Sailfish::Secrets::Result::Failed
-    //                && request.result().errorCode() == Sailfish::Secrets::Result::InteractionViewUserCanceledError) {
-    //         // Later on, in case of a valid key, don't ask again the
-    //         // user to grant access to key caching.
-    //         useCache = false;
-    //     }
-    // }
+    // Only passphrases of keys used to sign or decrypt are cached:
+    // librnp also asks for symmetric passwords and new passphrases.
+    bool useCache = key && rnp && rnp->passphraseCache()
+        && (!strcmp(pgp_context, "sign") || !strcmp(pgp_context, "decrypt"));
+    Sailfish::Secrets::Secret::Identifier cacheId;
+    if (useCache) {
+        cacheId = Sailfish::Secrets::Secret::Identifier(
+            primaryFingerprint(key), PassphraseCollection,
+            Sailfish::Secrets::SecretManager::DefaultEncryptedStoragePluginName);
+        useCache = cacheId.isValid();
+    }
+    if (useCache) {
+        Sailfish::Secrets::StoredSecretRequest request;
+        request.setManager(&secretManager);
+        request.setUserInteractionMode(Sailfish::Secrets::SecretManager::SystemInteraction);
+        request.setIdentifier(cacheId);
+        request.startRequest();
+        request.waitForFinished();
+        if (request.result().code() == Sailfish::Secrets::Result::Succeeded) {
+            QByteArray passphrase = request.secret().data();
+            if (Rnp::checkPassphrase(key, passphrase)) {
+                qCDebug(lcRnp) << "using the cached passphrase";
+                return copyPassphrase(&passphrase, buf, buf_len);
+            }
+            passphrase.fill('\0');
+            qCDebug(lcRnp) << "removing a cached passphrase that does not unlock the key";
+            Sailfish::Secrets::DeleteSecretRequest remove;
+            remove.setManager(&secretManager);
+            remove.setUserInteractionMode(Sailfish::Secrets::SecretManager::SystemInteraction);
+            remove.setIdentifier(cacheId);
+            remove.startRequest();
+            remove.waitForFinished();
+            if (remove.result().code() != Sailfish::Secrets::Result::Succeeded)
+                qCWarning(lcRnp) << "cannot remove the cached passphrase:" << remove.result().errorMessage();
+        } else if (request.result().errorCode() == Sailfish::Secrets::Result::DaemonError) {
+            // Secrets did not answer: a prompt would go through
+            // Secrets as well.
+            qCWarning(lcRnp) << "no reply from the passphrase cache:" << request.result().errorMessage();
+            return false;
+        } else if (request.result().errorCode() != Sailfish::Secrets::Result::InvalidCollectionError
+                   && request.result().errorCode() != Sailfish::Secrets::Result::InvalidSecretError) {
+            // Store only when the cache answered that it has no
+            // passphrase yet, not when access was refused.
+            qCDebug(lcRnp) << "passphrase cache unavailable:" << request.result().errorMessage();
+            useCache = false;
+        }
+    }
 
     Sailfish::Secrets::InteractionParameters::PromptText prompt;
     if (!strcmp(pgp_context, "sign"))
@@ -87,39 +168,41 @@ static bool unlock(rnp_ffi_t        ffi,
     qCDebug(lcRnp) << "Starting passphrase request";
     request.startRequest();
     request.waitForFinished();
-    if (request.result().code() == Sailfish::Secrets::Result::Succeeded) {
-        QByteArray passphrase = request.userInput();
-        if ((size_t)passphrase.length() < buf_len) {
-            memcpy(buf, passphrase.data(), passphrase.length() + 1);
-        }
-        passphrase.fill('x'); // Erase the passphrase from memory.
-        // if (useCache && cacheId.isValid() && ensureCacheCollection()) {
-        //     Sailfish::Secrets::StoreSecretRequest store;
-        //     // store.setInteractionParameters(uiParams);
+    if (request.result().code() != Sailfish::Secrets::Result::Succeeded)
+        return false;
 
-        //     store.setManager(&secretManager);
-        //     store.setSecretStorageType(Sailfish::Secrets::StoreSecretRequest::CollectionSecret);
-        //     store.setUserInteractionMode(Sailfish::Secrets::SecretManager::SystemInteraction);
-
-        //     Sailfish::Secrets::Secret pin(cacheId);
-        //     pin.setType(Sailfish::Secrets::Secret::TypeBlob);
-        //     pin.setData(request.userInput());
-        //     store.setSecret(pin);
-
-        //     qCDebug(lcRnp) << "Storing passphrase for" << cacheId.name();
-        //     store.startRequest();
-        //     store.waitForFinished();
-        //     qCDebug(lcRnp) << "-> return code" << store.result().code();
-        //     if (store.result().code() != Sailfish::Secrets::Result::Succeeded)
-        //         qCWarning(lcRnp) << store.result().errorMessage();
-        // }
+    QByteArray passphrase = request.userInput();
+    if (useCache && size_t(passphrase.length()) < buf_len
+        && Rnp::checkPassphrase(key, passphrase)
+        && ensureCacheCollection(&secretManager, cacheId.collectionName())) {
+        Sailfish::Secrets::StoreSecretRequest store;
+        store.setManager(&secretManager);
+        store.setSecretStorageType(Sailfish::Secrets::StoreSecretRequest::CollectionSecret);
+        store.setUserInteractionMode(Sailfish::Secrets::SecretManager::SystemInteraction);
+        Sailfish::Secrets::Secret secret(cacheId);
+        secret.setType(Sailfish::Secrets::Secret::TypeBlob);
+        secret.setData(passphrase);
+        store.setSecret(secret);
+        qCDebug(lcRnp) << "storing the passphrase";
+        store.startRequest();
+        store.waitForFinished();
+        if (store.result().code() != Sailfish::Secrets::Result::Succeeded)
+            qCWarning(lcRnp) << "cannot store the passphrase:" << store.result().errorMessage();
     }
-
-    return request.result().code() == Sailfish::Secrets::Result::Succeeded;
+    return copyPassphrase(&passphrase, buf, buf_len);
 }
 
-Rnp::Rnp(Rnp::Format format)
+bool Rnp::checkPassphrase(rnp_key_handle_t key, const QByteArray &passphrase)
+{
+    if (rnp_key_unlock(key, passphrase.constData()) != RNP_SUCCESS)
+        return false;
+    rnp_key_lock(key);
+    return true;
+}
+
+Rnp::Rnp(Rnp::Format format, bool passphraseCache)
     : m_format(format)
+    , m_passphraseCache(passphraseCache)
 {
     if (format == Rnp::GPG_COMPAT) {
         rnp_ffi_create(&m_ffi, RNP_KEYSTORE_GPG, RNP_KEYSTORE_GPG);
@@ -140,6 +223,11 @@ Rnp::~Rnp()
     delete m_publicKeyring;
     delete m_secretKeyring;
     rnp_ffi_destroy(m_ffi);
+}
+
+bool Rnp::passphraseCache() const
+{
+    return m_passphraseCache;
 }
 
 Rnp::Keyring& Rnp::publicKeyring() const
