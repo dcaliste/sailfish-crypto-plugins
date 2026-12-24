@@ -191,8 +191,16 @@ QStringList Rnp::importKeys(const QByteArray &data)
         ret << key.toObject()["fingerprint"].toString();
     }
     // The daemon does not destroy its plugins, so the keyrings are saved now.
-    if (!ret.isEmpty() && (!m_publicKeyring->save() || !m_secretKeyring->save()))
+    if (!ret.isEmpty() && (!m_publicKeyring->save() || !m_secretKeyring->save())) {
         ret.clear();
+        // Unload the imported keys: the keyrings are read from their
+        // files again when they are used. If only the secret keyring
+        // could not be saved, the public keys stay.
+        delete m_publicKeyring;
+        m_publicKeyring = nullptr;
+        delete m_secretKeyring;
+        m_secretKeyring = nullptr;
+    }
  out:
     if (in)
         rnp_input_destroy(in);

@@ -96,6 +96,7 @@ private slots:
     void findSecrets();
     void keyringSaved_data();
     void keyringSaved();
+    void importNotSaved();
     void removalSaved_data();
     void removalSaved();
     void storedKey_data();
@@ -651,6 +652,46 @@ void tst_Rnp::keyringSaved()
              QStringList() << QStringLiteral("pubring.kbx") << QStringLiteral("secring.kbx"));
     QCOMPARE(QFile::permissions(path), QFile::ReadOwner | QFile::WriteOwner
              | QFile::ReadUser | QFile::WriteUser);
+}
+
+// Keys that cannot be saved, here on a file size limit, are not kept: the
+// next import is saved without them.
+void tst_Rnp::importNotSaved()
+{
+    QString id;
+    QStringList fingerprints;
+    QVERIFY(generateKey(&id, &fingerprints));
+    QString importedId;
+    QStringList imported;
+    // Two different keys: the first import fails, the second is saved.
+    const QByteArray notSaved = exportedKey(RNP_KEY_EXPORT_SECRET, &importedId, &imported);
+    QVERIFY(!notSaved.isEmpty());
+    const QByteArray data = exportedKey(RNP_KEY_EXPORT_SECRET, &importedId, &imported);
+    QVERIFY(!data.isEmpty());
+
+    Plugin plugin;
+    Crypto::Key key;
+    struct rlimit limit;
+    QCOMPARE(getrlimit(RLIMIT_FSIZE, &limit), 0);
+    struct rlimit low = limit;
+    low.rlim_cur = 256;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    QCOMPARE(setrlimit(RLIMIT_FSIZE, &low), 0);
+    const Crypto::Result result
+        = plugin.importAndStoreKey(notSaved, Crypto::Key(), QByteArray(), QVariantMap(), &key);
+    QCOMPARE(setrlimit(RLIMIT_FSIZE, &limit), 0);
+    signal(SIGXFSZ, handler);
+    QCOMPARE(result.errorCode(), Crypto::Result::CryptoPluginKeyImportError);
+    QCOMPARE(plugin.m_rnp.publicKeyring().keyids(), QStringList() << id);
+
+    QCOMPARE(plugin.importAndStoreKey(data, Crypto::Key(), QByteArray(), QVariantMap(),
+                                      &key).code(),
+             Crypto::Result::Succeeded);
+    fingerprints << imported;
+    QCOMPARE(savedFingerprints(QStringLiteral("pubring.kbx"), RNP_LOAD_SAVE_PUBLIC_KEYS),
+             fingerprints);
+    QCOMPARE(savedFingerprints(QStringLiteral("secring.kbx"), RNP_LOAD_SAVE_SECRET_KEYS),
+             fingerprints);
 }
 
 void tst_Rnp::removalSaved_data()
