@@ -496,7 +496,8 @@ QByteArray Rnp::decrypt(const QByteArray &data, QList<Rnp::Signature> *signers) 
         qCWarning(lcRnp) << "cannot decrypt or retrieve output." << res;
         goto out;
     }
-    ret = QByteArray((char*)buf, len);
+    // librnp has no buffer for an empty message.
+    ret = len ? QByteArray((char*)buf, len) : QByteArray("");
     if (signers) {
         if (rnp_op_verify_get_signature_count(op, &len) == RNP_SUCCESS) {
             for (size_t i = 0; i < len; i++) {
