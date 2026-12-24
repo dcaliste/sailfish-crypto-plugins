@@ -8,7 +8,12 @@
 #include "rnp_p.h"
 #include "rnpffi.h"
 
-#include <QTemporaryDir>
+#include <QDateTime>
+#include <QRegularExpression>
+#include <limits>
+
+#include <Secrets/secretmanager.h>
+#include <Secrets/interactionrequest.h>
 
 using namespace Sailfish::Crypto;
 
@@ -68,204 +73,122 @@ Result RnpFfi::generateInitializationVector(CryptoManager::Algorithm algorithm,
                   QStringLiteral("The RNP plugin doesn't support generation of initialisation vector."));
 }
 
-static Result operationIsValid(CryptoManager::Operations operations,
-                               const KeyPairGenerationParameters &kpgParams)
+// Parses an expiration as rnp_cfg::get_expiration() of the rnp tools.
+static qulonglong expirationSeconds(const QString &value, bool *ok)
 {
-    if (!kpgParams.isValid()) {
-        return Result(Result::CryptoPluginKeyGenerationError,
-                      QStringLiteral("invalid key generation parameters."));
+    *ok = false;
+    static const QRegularExpression date(QStringLiteral("\\A([0-9]{4})[-/.]([0-9]{2})[-/.]([0-9]{2})\\z"));
+    static const QRegularExpression delta(QStringLiteral("\\A([0-9]+)([hdwmy]?)\\z"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatch match = date.match(value);
+    if (match.hasMatch()) {
+        // Local midnight at the start of that day, after now. Where
+        // daylight saving time starts at midnight, 01:00 as mktime().
+        const QDate day(match.captured(1).toInt(), match.captured(2).toInt(),
+                        match.captured(3).toInt());
+        if (!day.isValid())
+            return 0;
+        QDateTime midnight(day, QTime(0, 0));
+        if (!midnight.isValid())
+            midnight = QDateTime(day, QTime(1, 0));
+        const qint64 at = midnight.toMSecsSinceEpoch() / 1000;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch() / 1000;
+        *ok = at > now;
+        return *ok ? qulonglong(at - now) : 0;
     }
-    if (kpgParams.keyPairType() != KeyPairGenerationParameters::KeyPairDsa
-        && kpgParams.keyPairType() != KeyPairGenerationParameters::KeyPairRsa
-        && kpgParams.keyPairType() != KeyPairGenerationParameters::KeyPairCustom) {
+    match = delta.match(value);
+    if (!match.hasMatch())
+        return 0;
+    const qulonglong number = match.captured(1).toULongLong(ok);
+    if (!*ok || number > std::numeric_limits<uint32_t>::max()) {
+        *ok = false;
+        return 0;
+    }
+    const QString unit = match.captured(2).toLower();
+    switch (unit.isEmpty() ? 0 : unit.at(0).toLatin1()) {
+    case 'h': return number * 60 * 60;
+    case 'd': return number * 60 * 60 * 24;
+    case 'w': return number * 60 * 60 * 24 * 7;
+    case 'm': return number * 60 * 60 * 24 * 31;
+    case 'y': return number * 60 * 60 * 24 * 365;
+    default: return number;
+    }
+}
+
+// KeyPairCustom gives Ed25519 and X25519 keys (*bits is 0): librnp does
+// not encrypt to RSA keys by default. Without "expire", keys expire after
+// librnp's default of two years.
+static Result generationParameters(const KeyPairGenerationParameters &kpgParams,
+                                   uint32_t *bits, qint64 *expiration)
+{
+    if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairCustom) {
+        *bits = 0;
+    } else if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairRsa) {
+        RsaKeyPairGenerationParameters rkpgp(kpgParams);
+        if (rkpgp.modulusLength() < 3072 || rkpgp.modulusLength() > 4096
+            || rkpgp.publicExponent() != 65537 || rkpgp.numberPrimes() != 2) {
+            return Result(Result::CryptoPluginKeyGenerationError,
+                          QStringLiteral("unsupported RSA parameters."));
+        }
+        *bits = rkpgp.modulusLength();
+    } else {
         return Result(Result::CryptoPluginKeyGenerationError,
                       QStringLiteral("unsupported key pair algorithm."));
     }
-    if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairDsa
-        && (operations & CryptoManager::OperationEncrypt)) {
-        return Result(Result::CryptoPluginKeyGenerationError,
-                      QStringLiteral("unsupported algorithm for operation."));
-    }
-    if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairDsa) {
-        DsaKeyPairGenerationParameters dkpgp(kpgParams);
-        if (dkpgp.modulusLength() != 1024) {
-            qCWarning(lcSailfishCryptoPlugin) << "RNP only support 1024 bits for DSA algorithm.";
+
+    // As rnpkeys --expiration: a date (yyyy-mm-dd), or a number of
+    // seconds, hours, days, weeks, months of 31 days or years of 365
+    // days (60, 20h, 30d, 2w, 6m, 1y); 0 for a key that does not expire.
+    *expiration = -1;
+    const QVariantMap custom = kpgParams.customParameters();
+    QVariantMap::ConstIterator expire = custom.constFind("expire");
+    if (expire != custom.constEnd()) {
+        bool ok = false;
+        qulonglong seconds = 0;
+        if (expire->type() == QVariant::String)
+            seconds = expirationSeconds(expire->toString(), &ok);
+        // The key must expire within OpenPGP's 32-bit timestamps: librnp
+        // adds creation and expiration in 32 bits when it verifies.
+        const qulonglong now = qulonglong(QDateTime::currentMSecsSinceEpoch() / 1000);
+        if (!ok || now + seconds > std::numeric_limits<uint32_t>::max()) {
+            return Result(Result::CryptoPluginKeyGenerationError,
+                          QStringLiteral("invalid expire custom parameter."));
         }
+        *expiration = qint64(seconds);
     }
     return Result();
 }
 
-// Result RnpFfi::generateSubkey(const Key &keyTemplate,
-//                               const KeyPairGenerationParameters &kpgParams,
-//                               Key *key,
-//                               const QString &home)
-// {
-//     Result check = operationIsValid(keyTemplate.operations(), kpgParams);
-//     if (check.code() != Result::Succeeded) {
-//         return check;
-//     }
+// With a repeat instruction, asks for a new passphrase twice.
+static Result askPassphrase(const QString &instruction, const QString &repeat,
+                            QByteArray *passphrase)
+{
+    Sailfish::Secrets::SecretManager secretManager;
+    Sailfish::Secrets::InteractionParameters::PromptText prompt;
+    Sailfish::Secrets::InteractionParameters uiParams;
+    if (!repeat.isEmpty()) {
+        uiParams.setOperation(Sailfish::Secrets::InteractionParameters::CreatePassword);
+        prompt.setNewInstruction(instruction);
+        prompt.setRepeatInstruction(repeat);
+    } else {
+        prompt.setInstruction(instruction);
+    }
+    uiParams.setPromptText(prompt);
+    uiParams.setInputType(Sailfish::Secrets::InteractionParameters::AlphaNumericInput);
+    uiParams.setEchoMode(Sailfish::Secrets::InteractionParameters::PasswordEcho);
 
-    // GPGmeContext ctx(m_protocol, home);
-    // if (!ctx) {
-    //     return Result(Result::CryptoPluginKeyGenerationError, ctx.error());
-    // }
-
-    // GPGmeKey primary = GPGmeKey::fromUid(ctx, keyTemplate.collectionName());
-    // if (!primary) {
-    //     return Result(Result::StorageError,
-    //                   QStringLiteral("cannot list keys from %1: %2.").arg(keyTemplate.collectionName()).arg(primary.error()));
-    // }
-
-    // GPGmeKeyEdit params(kpgParams, keyTemplate.operations());
-    // GPGmeData out;
-    // gpgme_error_t err;
-    // err = gpgme_op_edit(ctx, primary, _edit_cb, &params, out);
-    // if (gpgme_err_code(err) != GPG_ERR_NO_ERROR) {
-    //     return Result(Result::CryptoPluginKeyGenerationError,
-    //                   QStringLiteral("cannot edit key: %1").arg(gpgme_strerror(err)));
-    // }
-
-    // GPGmeKey gkey(ctx, primary.fingerprint());
-    // if (!gkey) {
-    //     return Result(Result::CryptoPluginKeyGenerationError,
-    //                   QStringLiteral("cannot retrieve new key %1: %2.").arg(primary.fingerprint()).arg(gkey.error()));
-    // }
-    // // Assume new key is the last one.
-    // while (gkey.sub && gkey.sub->next) {
-    //     gkey.sub = gkey.sub->next;
-    // }
-    // gkey.toKey(key, this->name());
-    // if (!home.isEmpty()) {
-    //     key->setFilterData("Ephemeral-Home", home);
-    // }
-
-//     return Result();
-// }
-
-// Result RnpFfi::generateKey(const Key &keyTemplate,
-//                            const KeyPairGenerationParameters &kpgParams,
-//                            Key *key,
-//                            const QString &home)
-// {
-//     Result check = operationIsValid(keyTemplate.operations(), kpgParams);
-//     if (check.code() != Result::Succeeded) {
-//         return check;
-//     }
-//     QVariantMap::ConstIterator name = kpgParams.customParameters().constFind("name");
-//     if (m_protocol == GPGME_PROTOCOL_OpenPGP
-//         && name == kpgParams.customParameters().constEnd()) {
-//         return Result(Result::CryptoPluginKeyGenerationError,
-//                       QStringLiteral("missing name custom parameter."));
-//     }
-//     QVariantMap::ConstIterator email = kpgParams.customParameters().constFind("email");
-//     if (email == kpgParams.customParameters().constEnd()) {
-//         return Result(Result::CryptoPluginKeyGenerationError,
-//                       QStringLiteral("missing email custom parameter."));
-//     }
-//     QVariantMap::ConstIterator pass = kpgParams.customParameters().constFind("passphrase");
-//     QString passphrase;
-//     if (pass != kpgParams.customParameters().constEnd()) {
-//         passphrase = pass->toString();
-//     } else {
-//         // If no password is given, either ask
-//         // or check that empty passphrase is request
-//         QVariantMap::ConstIterator empty = kpgParams.customParameters().constFind("emptyPassphrase");
-//         if (empty == kpgParams.customParameters().constEnd()) {
-//             Sailfish::Secrets::SecretManager secretManager;
-//             Sailfish::Secrets::InteractionParameters uiParams;
-//             uiParams.setOperation(Sailfish::Secrets::InteractionParameters::CreatePassword);
-//             uiParams.setInputType(Sailfish::Secrets::InteractionParameters::AlphaNumericInput);
-//             uiParams.setEchoMode(Sailfish::Secrets::InteractionParameters::PasswordEcho);
-
-//             Sailfish::Secrets::InteractionRequest request;
-//             request.setInteractionParameters(uiParams);
-//             request.setManager(&secretManager);
-
-//             request.startRequest();
-//             request.waitForFinished();
-//             if (request.result().code() == Sailfish::Secrets::Result::Succeeded) {
-//                 passphrase = request.userInput();
-//             } else {
-//                 return Result(Result::CryptoPluginKeyGenerationError,
-//                               request.result().errorMessage());
-//             }
-//         }
-//     }
-
-    // GPGmeContext ctx(m_protocol, home);
-    // if (!ctx) {
-    //     return Result(Result::CryptoPluginKeyGenerationError, ctx.error());
-    // }
-
-    // QString gnupgKeyParms = "<GnupgKeyParms format=\"internal\">\n";
-    // if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairDsa) {
-    //     gnupgKeyParms += "Key-Type: DSA\n";
-    //     gnupgKeyParms += "Key-Length: 1024\n";
-    //     gnupgKeyParms += "Subkey-Type: DSA\n";
-    //     gnupgKeyParms += "Subkey-Length: 1024\n";
-    // } else if (kpgParams.keyPairType() == KeyPairGenerationParameters::KeyPairRsa) {
-    //     RsaKeyPairGenerationParameters rkpgp(kpgParams);
-    //     gnupgKeyParms += "Key-Type: RSA\n";
-    //     gnupgKeyParms += QStringLiteral("Key-Length: %1\n").arg(rkpgp.modulusLength());
-    //     gnupgKeyParms += "Subkey-Type: RSA\n";
-    //     gnupgKeyParms += QStringLiteral("Subkey-Length: %1\n").arg(rkpgp.modulusLength());
-    // } else {
-    //     gnupgKeyParms += "Key-Type: default\n";
-    // }
-    // if (keyTemplate.operations() & CryptoManager::OperationSign) {
-    //     gnupgKeyParms += "Key-Usage: sign\n";
-    // }
-    // else if (keyTemplate.operations() & CryptoManager::OperationEncrypt) {
-    //     gnupgKeyParms += "Key-Usage: encrypt\n";
-    // }
-    // if (m_protocol == GPGME_PROTOCOL_OpenPGP) {
-    //     gnupgKeyParms += QStringLiteral("Name-Real: %1\n").arg(name->toString());
-    //     QVariantMap::ConstIterator comment = kpgParams.customParameters().constFind("comment");
-    //     if (comment != kpgParams.customParameters().constEnd())
-    //         gnupgKeyParms += QStringLiteral("Name-Comment: %1\n").arg(comment->toString());
-    // }
-    // gnupgKeyParms += QStringLiteral("Name-Email: %1\n").arg(email->toString());
-    // QVariantMap::ConstIterator expire = kpgParams.customParameters().constFind("expire");
-    // if (expire != kpgParams.customParameters().constEnd()) {
-    //     gnupgKeyParms += QStringLiteral("Expire-Date: %1\n").arg(expire->toString());
-    // }
-    // if (!passphrase.isEmpty()) {
-    //     gnupgKeyParms += QStringLiteral("Passphrase: %1\n").arg(passphrase);
-    // }
-    // gnupgKeyParms += QStringLiteral("</GnupgKeyParms>");
-
-    // gpgme_error_t err;
-    // if (m_protocol == GPGME_PROTOCOL_OpenPGP) {
-    //     err = gpgme_op_genkey(ctx, gnupgKeyParms.toUtf8().constData(), 0, 0);
-    // } else {
-    //     GPGmeData pub, priv;
-    //     if (!pub || !priv) {
-    //         return Result(Result::CryptoPluginKeyGenerationError,
-    //                       QStringLiteral("cannot create data."));
-    //     }
-
-    //     err = gpgme_op_genkey(ctx, gnupgKeyParms.toUtf8().constData(), pub, priv);
-
-    //     // Todo do something with the public data which represent a
-    //     // certificate request for S/MIME. Not implemented yet.
-    // }
-    // if (gpgme_err_code(err) != GPG_ERR_NO_ERROR) {
-    //     return Result(Result::CryptoPluginKeyGenerationError,
-    //                   QStringLiteral("cannot generate key: %1").arg(gpgme_strerror(err)));
-    // }
-    // gpgme_genkey_result_t result = gpgme_op_genkey_result(ctx);
-    // GPGmeKey gkey(ctx, result->fpr);
-    // if (!gkey) {
-    //     return Result(Result::CryptoPluginKeyGenerationError,
-    //                   QStringLiteral("cannot retrieve new key %1: %2.").arg(result->fpr).arg(gkey.error()));
-    // }
-    // gkey.toKey(key, this->name());
-    // if (!home.isEmpty()) {
-    //     key->setFilterData("Ephemeral-Home", home);
-    // }
-
-//     return Result();
-// }
+    Sailfish::Secrets::InteractionRequest request;
+    request.setInteractionParameters(uiParams);
+    request.setManager(&secretManager);
+    request.startRequest();
+    request.waitForFinished();
+    if (request.result().code() != Sailfish::Secrets::Result::Succeeded) {
+        return Result(Result::CryptoPluginKeyGenerationError,
+                      request.result().errorMessage());
+    }
+    *passphrase = request.userInput();
+    return Result();
+}
 
 Result RnpFfi::generateKey(const Key &keyTemplate,
                            const KeyPairGenerationParameters &kpgParams,
@@ -273,29 +196,13 @@ Result RnpFfi::generateKey(const Key &keyTemplate,
                            const QVariantMap &customParameters,
                            Key *key)
 {
+    Q_UNUSED(keyTemplate);
+    Q_UNUSED(kpgParams);
     Q_UNUSED(skdfParams);
     Q_UNUSED(customParameters);
-
-    if (keyTemplate.collectionName().isEmpty()) {
-        QTemporaryDir tmp;
-        if (!tmp.isValid()) {
-            return Result(Result::CryptoPluginKeyGenerationError,
-                          QStringLiteral("cannot create temporary directory: %1.").arg(tmp.errorString()));
-        }
-        Result result; // = generateKey(keyTemplate, kpgParams, key, tmp.path());
-        if (result.code() == Result::Succeeded) {
-            tmp.setAutoRemove(false);
-        }
-        return result;
-    } else {
-        if (keyTemplate.filterData("Ephemeral-Home").isEmpty()) {
-            return Result(Result::CryptoPluginKeyGenerationError,
-                          QStringLiteral("cannot create subkey for %1: no home in template.").arg(keyTemplate.collectionName()));
-        }
-        // return generateSubkey(keyTemplate, kpgParams,
-        //                       key, keyTemplate.filterData("Ephemeral-Home"));
-        return Result();
-    }
+    Q_UNUSED(key);
+    return Result(Result::OperationNotSupportedError,
+                  QStringLiteral("The RNP plugin cannot return keys; keys must be stored in the RNP plugin."));
 }
 
 Result RnpFfi::generateAndStoreKey(const Key &keyTemplate,
@@ -307,12 +214,74 @@ Result RnpFfi::generateAndStoreKey(const Key &keyTemplate,
     Q_UNUSED(skdfParams);
     Q_UNUSED(customParameters);
 
-    // if (keyTemplate.collectionName().isEmpty()
-    //     || keyTemplate.collectionName().compare("import") == 0) {
-    //     return generateKey(keyTemplate, kpgParams, keyMetadata, QString());
-    // } else {
-    //     return generateSubkey(keyTemplate, kpgParams, keyMetadata, QString());
-    // }
+    uint32_t bits = 0;
+    qint64 expiration = -1;
+    Result check = generationParameters(kpgParams, &bits, &expiration);
+    if (check.code() != Result::Succeeded) {
+        return check;
+    }
+    // Saving would replace a keyring file that could not be read.
+    if (!m_rnp->publicKeyring().isValid() || !m_rnp->secretKeyring().isValid()) {
+        return Result(Result::StorageError,
+                      QStringLiteral("failed to open keyrings at path '%1' and '%2'.")
+                      .arg(m_rnp->publicKeyring().path())
+                      .arg(m_rnp->secretKeyring().path()));
+    }
+
+    const QVariantMap params = kpgParams.customParameters();
+    QByteArray passphrase;
+    QString fp;
+    if (keyTemplate.collectionName().isEmpty()
+        || keyTemplate.collectionName().compare("import") == 0) {
+        const QString name = params.value("name").toString();
+        const QString email = params.value("email").toString();
+        if (name.isEmpty() || email.isEmpty()) {
+            return Result(Result::CryptoPluginKeyGenerationError,
+                          QStringLiteral("missing name or email custom parameter."));
+        }
+        const QString userId = QStringLiteral("%1 <%2>").arg(name, email);
+        // An empty passphrase leaves the key unprotected; in the dialog
+        // the user enters it twice.
+        if (params.contains("passphrase")) {
+            passphrase = params.value("passphrase").toByteArray();
+            // librnp takes the passphrase up to the first NUL.
+            if (passphrase.contains('\0')) {
+                passphrase.fill('x');
+                return Result(Result::CryptoPluginKeyGenerationError,
+                              QStringLiteral("invalid passphrase custom parameter."));
+            }
+        } else if (!params.value("emptyPassphrase").toBool()) {
+            check = askPassphrase(QStringLiteral("Choose a passphrase for the key of %1").arg(userId),
+                                  QStringLiteral("Repeat the passphrase for the key of %1").arg(userId),
+                                  &passphrase);
+            if (check.code() != Result::Succeeded) {
+                return check;
+            }
+        }
+        fp = m_rnp->generateKey(userId, bits, expiration, passphrase);
+    } else {
+        Rnp::Key primary = m_rnp->publicKeyring().key(keyTemplate.collectionName());
+        if (!primary.hasSecret()
+            || primary.keyid().compare(keyTemplate.collectionName(), Qt::CaseInsensitive)) {
+            return Result(Result::InvalidKeyIdentifier,
+                          QStringLiteral("cannot retrieve secret key %1.").arg(keyTemplate.collectionName()));
+        }
+        if (primary.isProtected()) {
+            check = askPassphrase(QStringLiteral("Unlock key %1 to add a subkey")
+                                  .arg(primary.keyid().right(8)), QString(), &passphrase);
+            if (check.code() != Result::Succeeded) {
+                return check;
+            }
+        }
+        fp = m_rnp->generateSubkey(primary, bits, expiration, passphrase);
+    }
+    passphrase.fill('x'); // Erase the passphrase from memory.
+    if (fp.isEmpty()) {
+        return Result(Result::CryptoPluginKeyGenerationError,
+                      QStringLiteral("cannot generate key."));
+    }
+    *keyMetadata = m_rnp->publicKeyring().fromFingerprint(fp).toCryptoKey(name());
+
     return Result();
 }
 
@@ -444,17 +413,12 @@ Result RnpFfi::importKey(const QByteArray &data,
                          const QVariantMap &customParameters,
                          Key *importedKey)
 {
-    QTemporaryDir tmp;
-    if (!tmp.isValid()) {
-        return Result(Result::CryptoPluginKeyImportError,
-                      QStringLiteral("cannot create temporary directory: %1.").arg(tmp.errorString()));
-    }
-    // Result result = importKey(data, passphrase, customParameters, importedKey, tmp.path());
-    // if (result.code() == Result::Succeeded) {
-    //     tmp.setAutoRemove(false);
-    // }
-    // return result;
-    return Result();
+    Q_UNUSED(data);
+    Q_UNUSED(passphrase);
+    Q_UNUSED(customParameters);
+    Q_UNUSED(importedKey);
+    return Result(Result::OperationNotSupportedError,
+                  QStringLiteral("The RNP plugin cannot return keys; keys must be stored in the RNP plugin."));
 }
 
 Result RnpFfi::importAndStoreKey(const QByteArray &data,

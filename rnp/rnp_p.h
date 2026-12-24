@@ -43,6 +43,7 @@ class Q_DECL_EXPORT Rnp
 
         bool isValid() const;
         bool hasSecret() const;
+        bool isProtected() const;
         QString keyid() const;
         QString fingerprint() const;
         QStringList fingerprints() const;
@@ -98,6 +99,18 @@ class Q_DECL_EXPORT Rnp
     Keyring& secretKeyring() const;
 
     QStringList importKeys(const QByteArray &data);
+    // Return the fingerprint of the new key, or nothing on failure.
+    // bits is the RSA key size, or 0 for Ed25519 and X25519. A new RSA key
+    // is of version 4, a new Ed25519 key of version 6; a subkey has the
+    // version of its primary key.
+    // A negative expiration keeps librnp's default. An empty passphrase
+    // leaves the key unprotected.
+    QString generateKey(const QString &userId, uint32_t bits, qint64 expiration,
+                        const QByteArray &passphrase);
+    // The subkey is protected when its primary key is, with the
+    // passphrase of the primary key.
+    QString generateSubkey(const Key &primary, uint32_t bits, qint64 expiration,
+                           const QByteArray &passphrase);
 
     QByteArray sign(const QByteArray &data, const Key key[], bool armor) const;
     QList<Signature> verify(const QByteArray &data, const QByteArray &signature) const;

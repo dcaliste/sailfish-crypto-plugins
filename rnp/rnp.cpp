@@ -70,10 +70,16 @@ static bool unlock(rnp_ffi_t        ffi,
     // }
 
     Sailfish::Secrets::InteractionParameters::PromptText prompt;
+    QString id;
+    char *keyid = nullptr;
+    if (rnp_key_get_keyid(key, &keyid) == RNP_SUCCESS) {
+        id = QString::fromLatin1(keyid);
+        rnp_buffer_destroy(keyid);
+    }
     if (!strcmp(pgp_context, "sign"))
-        prompt.setInstruction(QStringLiteral("Unlock key %1 to sign").arg(fp.right(8)));
+        prompt.setInstruction(QStringLiteral("Unlock key %1 to sign").arg(id.right(8)));
     else if (!strcmp(pgp_context, "decrypt"))
-        prompt.setInstruction(QStringLiteral("Unlock key %1 to decrypt").arg(fp.right(8)));
+        prompt.setInstruction(QStringLiteral("Unlock key %1 to decrypt").arg(id.right(8)));
 
     Sailfish::Secrets::InteractionParameters uiParams;
     uiParams.setPromptText(prompt);
@@ -202,6 +208,128 @@ QStringList Rnp::importKeys(const QByteArray &data)
     return ret;    
 }
 
+static QString fingerprintOf(rnp_key_handle_t key)
+{
+    QString fp;
+    char *fprint = nullptr;
+    if (key && rnp_key_get_fprint(key, &fprint) == RNP_SUCCESS) {
+        fp = QString::fromLatin1(fprint);
+        rnp_buffer_destroy(fprint);
+    }
+    return fp;
+}
+
+// Runs op, which is destroyed afterwards. A null password leaves the
+// key unprotected, an empty one protects it with the empty password.
+static rnp_result_t generate(rnp_op_generate_t op, uint32_t bits, qint64 expiration,
+                             const QByteArray &userId, const char *password,
+                             rnp_key_handle_t *key)
+{
+    rnp_result_t res;
+    if ((bits && (res = rnp_op_generate_set_bits(op, bits)))
+        || (expiration >= 0
+            && (res = rnp_op_generate_set_expiration(op, uint32_t(expiration))))
+        || (!userId.isEmpty()
+            && (res = rnp_op_generate_set_userid(op, userId.constData())))
+        || (password
+            && (res = rnp_op_generate_set_protection_password(op, password)))
+        || (res = rnp_op_generate_execute(op))
+        || (res = rnp_op_generate_get_key(op, key))) {
+        qCWarning(lcRnp) << "cannot generate key." << res;
+    }
+    rnp_op_generate_destroy(op);
+    return res;
+}
+
+QString Rnp::generateKey(const QString &userId, uint32_t bits, qint64 expiration,
+                         const QByteArray &passphrase)
+{
+    if (!m_publicKeyring)
+        m_publicKeyring = new Keyring(this, Keyring::PUBLIC);
+    if (!m_secretKeyring)
+        m_secretKeyring = new Keyring(this, Keyring::SECRET);
+
+    QString fp;
+    rnp_op_generate_t op = nullptr;
+    rnp_key_handle_t primary = nullptr;
+    rnp_key_handle_t sub = nullptr;
+    // As rnp_generate_key_ex(), the primary key is protected once its
+    // subkey exists: adding the subkey would otherwise unlock it
+    // through unlock(). Protecting leaves a key unlocked.
+    if (rnp_op_generate_create(&op, m_ffi, bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_ED25519)
+        || (!bits && rnp_op_generate_set_v6_key(op))
+        || generate(op, bits, expiration, userId.toUtf8(), nullptr, &primary)
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary,
+                                         bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_X25519)
+        || generate(op, bits, expiration, QByteArray(),
+                    passphrase.isEmpty() ? nullptr : passphrase.constData(), &sub)
+        || (!passphrase.isEmpty()
+            && (rnp_key_protect(primary, passphrase.constData(),
+                                nullptr, nullptr, nullptr, 0)
+                || rnp_key_lock(primary) || rnp_key_lock(sub)))) {
+        qCWarning(lcRnp) << "cannot generate key pair.";
+        if (primary)
+            rnp_key_remove(primary, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET
+                           | RNP_KEY_REMOVE_SUBKEYS);
+    } else {
+        fp = fingerprintOf(primary);
+        // The daemon does not destroy its plugins, so the keyrings are saved now.
+        if (!m_publicKeyring->save() || !m_secretKeyring->save()) {
+            rnp_key_remove(primary, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET
+                           | RNP_KEY_REMOVE_SUBKEYS);
+            // A public key already written goes again; if this fails
+            // too, a key without its secret part may stay on disk.
+            m_publicKeyring->save();
+            m_secretKeyring->save();
+            fp.clear();
+        }
+    }
+    if (sub)
+        rnp_key_handle_destroy(sub);
+    if (primary)
+        rnp_key_handle_destroy(primary);
+    return fp;
+}
+
+QString Rnp::generateSubkey(const Rnp::Key &primary, uint32_t bits, qint64 expiration,
+                            const QByteArray &passphrase)
+{
+    if (!m_publicKeyring)
+        m_publicKeyring = new Keyring(this, Keyring::PUBLIC);
+    if (!m_secretKeyring)
+        m_secretKeyring = new Keyring(this, Keyring::SECRET);
+
+    QString fp;
+    rnp_op_generate_t op = nullptr;
+    rnp_key_handle_t sub = nullptr;
+    // The subkey is protected with the passphrase of its primary key,
+    // also when that is empty.
+    const bool protect = primary.isProtected();
+    if ((protect && rnp_key_unlock(primary, passphrase.constData()))
+        || rnp_op_generate_subkey_create(&op, m_ffi, primary,
+                                         bits ? RNP_ALGNAME_RSA : RNP_ALGNAME_X25519)
+        || generate(op, bits, expiration, QByteArray(),
+                    protect ? passphrase.constData() : nullptr, &sub)
+        || (protect && rnp_key_lock(sub))) {
+        qCWarning(lcRnp) << "cannot generate subkey.";
+        if (sub)
+            rnp_key_remove(sub, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET);
+    } else {
+        fp = fingerprintOf(sub);
+        if (!m_publicKeyring->save() || !m_secretKeyring->save()) {
+            rnp_key_remove(sub, RNP_KEY_REMOVE_PUBLIC | RNP_KEY_REMOVE_SECRET);
+            m_publicKeyring->save();
+            m_secretKeyring->save();
+            fp.clear();
+        }
+    }
+    if (protect)
+        rnp_key_lock(primary);
+    if (sub)
+        rnp_key_handle_destroy(sub);
+    return fp;
+}
+
 QByteArray Rnp::sign(const QByteArray &data, const Rnp::Key key[], bool armor) const
 {
     QByteArray ret;
@@ -227,13 +355,9 @@ QByteArray Rnp::sign(const QByteArray &data, const Rnp::Key key[], bool armor) c
         qCWarning(lcRnp) << "cannot set armor status." << res;
         goto out;
     }
+    // librnp signs with the key or a usable signing subkey of it.
     for (uint i = 0; key[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canSign;
-        if ((res = rnp_key_allows_usage(key[i], "sign", &canSign)) || !canSign ) {
-            qCWarning(lcRnp) << "key cannot sign." << res;
-            goto out;
-        }
         if ((res = rnp_op_sign_add_signature(op, key[i], nullptr))) {
             qCWarning(lcRnp) << "cannot add key for signature." << res;
             goto out;
@@ -414,13 +538,9 @@ QByteArray Rnp::encrypt(const QByteArray &data, const Rnp::Key recipients[],
         qCWarning(lcRnp) << "cannot set armor status." << res;
         goto out;
     }
+    // librnp encrypts to the key or a usable encryption subkey of it.
     for (uint i = 0; recipients[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canEncrypt;
-        if ((res = rnp_key_allows_usage(recipients[i], "encrypt", &canEncrypt)) || !canEncrypt ) {
-            qCWarning(lcRnp) << "key cannot encrypt." << res;
-            goto out;
-        }
         if ((res = rnp_op_encrypt_add_recipient(op, recipients[i]))) {
             qCWarning(lcRnp) << "cannot add recipient key." << res;
             goto out;
@@ -428,11 +548,6 @@ QByteArray Rnp::encrypt(const QByteArray &data, const Rnp::Key recipients[],
     }
     for (uint i = 0; signers[i].isValid(); i++) {
         qCDebug(lcRnp) << "adding a key.";
-        bool canSign;
-        if ((res = rnp_key_allows_usage(signers[i], "sign", &canSign)) || !canSign ) {
-            qCWarning(lcRnp) << "key cannot sign." << res;
-            goto out;
-        }
         if ((res = rnp_op_encrypt_add_signature(op, signers[i], nullptr))) {
             qCWarning(lcRnp) << "cannot add signature key." << res;
             goto out;
@@ -581,6 +696,12 @@ bool Rnp::Key::hasSecret() const
     return m_key && rnp_key_have_secret(m_key, &secret) == RNP_SUCCESS && secret;
 }
 
+bool Rnp::Key::isProtected() const
+{
+    bool prot = false;
+    return m_key && rnp_key_is_protected(m_key, &prot) == RNP_SUCCESS && prot;
+}
+
 QString Rnp::Key::keyid() const
 {
     QString id;
@@ -717,11 +838,11 @@ Sailfish::Crypto::Key Rnp::Key::toCryptoKey(const QString &pluginName) const
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmRsa);
         else if (!strcmp(algo, "DSA"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmDsa);
-        else if (!strcmp(algo, "EDDSA"))
+        else if (!strcmp(algo, "EDDSA") || !strcmp(algo, "ED25519"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEdDsa);
         else if (!strcmp(algo, "ECDSA"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEcDsa);
-        else if (!strcmp(algo, "ECDH"))
+        else if (!strcmp(algo, "ECDH") || !strcmp(algo, "X25519"))
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmEcDh);
         else
             output.setAlgorithm(Sailfish::Crypto::CryptoManager::AlgorithmUnknown);
