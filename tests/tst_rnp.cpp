@@ -402,6 +402,11 @@ void tst_Rnp::decryptSigned()
              rnp_result_t(RNP_SUCCESS));
     rnp_output_t out = nullptr;
     QCOMPARE(rnp_output_to_memory(&out, 0), rnp_result_t(RNP_SUCCESS));
+    // Existing RSA keys must still decrypt; librnp does not encrypt to
+    // them by default.
+    QCOMPARE(rnp_add_security_rule(ffi, RNP_FEATURE_PK_ALG, RNP_ALGNAME_RSA,
+                                   RNP_SECURITY_OVERRIDE, 0, RNP_SECURITY_DEFAULT),
+             rnp_result_t(RNP_SUCCESS));
     rnp_op_encrypt_t op = nullptr;
     QCOMPARE(rnp_op_encrypt_create(&op, ffi, in, out), rnp_result_t(RNP_SUCCESS));
     QCOMPARE(rnp_op_encrypt_add_recipient(op, recipient), rnp_result_t(RNP_SUCCESS));
