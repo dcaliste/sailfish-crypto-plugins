@@ -15,7 +15,7 @@ BuildRequires:  pkgconfig(sailfishsecrets)
 BuildRequires:  pkgconfig(sailfishcrypto)
 BuildRequires:  pkgconfig(sailfishsecretspluginapi)
 BuildRequires:  pkgconfig(sailfishcryptopluginapi)
-BuildRequires:  pkgconfig(librnp)
+BuildRequires:  pkgconfig(librnp) >= 0.19.0
 
 %description
 Implement cryptographic operations for email or secrets based on

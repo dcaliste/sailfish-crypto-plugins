@@ -268,7 +268,9 @@ Result RnpKeys::removeSecret(const QString &collectionName,
         }
     }
     // The daemon does not destroy its plugins, so the keyrings are saved now.
-    if (!m_rnp->publicKeyring().save() || !m_rnp->secretKeyring().save()) {
+    // The secret one goes first: a secret key without its public key could
+    // not be removed.
+    if (!m_rnp->saveKeyrings(Rnp::Keyring::SECRET)) {
         return Result(Result::DatabaseError,
                       QStringLiteral("cannot save keyrings."));
     }
